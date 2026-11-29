@@ -94,6 +94,16 @@ def delete_camera_config(cam_id: str, request: Request):
     return {"ok": True}
 
 
+@router.post("/{cam_id}/reconnect")
+def reconnect_camera(cam_id: str, request: Request):
+    nvr = request.app.state.nvr
+    stream_frame_cache.clear_camera(cam_id)
+    ok = nvr.reconnect_camera(cam_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Cámara no encontrada o deshabilitada")
+    return {"ok": True, "camera_id": cam_id}
+
+
 @router.get("/{cam_id}/network")
 def get_camera_network(cam_id: str, request: Request):
     repo = request.app.state.nvr.cam_repo
