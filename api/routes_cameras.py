@@ -1,0 +1,190 @@
+import asyncio
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from core.config import STREAM_QUALITY_PROFILES, resolve_stream_profile
+from core.network_configurator import ONVIFNetworkConfigurator
+from core.stream_encoder import stream_frame_cache
+from domain.models import CameraConfig
+
+router = APIRouter(prefix="/cameras", tags=["Cámaras"])
+
+
+class StaticIPRequest(BaseModel):
+    interface_token: str
+    ip_address: str
+    prefix_length: int = Field(24, ge=8, le=30)
+    gateway: str = ""
+
+
+@router.get("")
+def list_cameras(request: Request):
+    nvr = request.app.state.nvr
+    items = []
+    for k, v in nvr.configs.items():
+        w = nvr.workers.get(k)
+        p = nvr.ptz_controllers.get(k)
+        items.append(
+            {
+                "id": k,
+                "name": v.name,
+                "connected": w.is_connected if w else False,
+                "ptz_enabled": v.ptz.enabled,
+                "ptz_ready": p.is_ready if p else False,
+                "auto_tracking": v.ptz.auto_tracking,
+            }
+        )
+    return {"cameras": items}
+
+
+@router.get("/stream-profiles")
+def list_stream_profiles():
+    return {
+        "profiles": [
+            {
+                "key": p.key,
+                "label": p.label,
+                "max_width": p.max_width,
+                "max_height": p.max_height,
+                "jpeg_quality": p.jpeg_quality,
+            }
+            for p in STREAM_QUALITY_PROFILES.values()
+        ]
+    }
+
+
+@router.get("/config")
+def get_all_camera_configs(request: Request):
+    return {"cameras": [c.model_dump() for c in request.app.state.nvr.cam_repo.get_all()]}
+
+
+@router.post("/config")
+def create_camera_config(cam: CameraConfig, request: Request):
+    repo = request.app.state.nvr.cam_repo
+    if any(c.id == cam.id for c in repo.get_all()):
+        raise HTTPException(status_code=400, detail="Ya existe una cámara con ese ID")
+    repo.save(cam)
+    request.app.state.nvr.reload_cameras()
+    return {"ok": True, "camera": cam.model_dump()}
+
+
+@router.put("/{cam_id}/config")
+def update_camera_config(cam_id: str, updated: CameraConfig, request: Request):
+    repo = request.app.state.nvr.cam_repo
+    existing = next((c for c in repo.get_all() if c.id == cam_id), None)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Cámara no encontrada")
+
+    updated.id = cam_id
+    repo.save(updated)
+    request.app.state.nvr.reload_cameras()
+    return {"ok": True, "camera": updated.model_dump()}
+
+
+@router.delete("/{cam_id}/config")
+def delete_camera_config(cam_id: str, request: Request):
+    repo = request.app.state.nvr.cam_repo
+    existing = next((c for c in repo.get_all() if c.id == cam_id), None)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Cámara no encontrada")
+
+    repo.delete(cam_id)
+    stream_frame_cache.clear_camera(cam_id)
+    request.app.state.nvr.reload_cameras()
+    return {"ok": True}
+
+
+@router.get("/{cam_id}/network")
+def get_camera_network(cam_id: str, request: Request):
+    repo = request.app.state.nvr.cam_repo
+    cam = next((c for c in repo.get_all() if c.id == cam_id), None)
+    if not cam:
+        raise HTTPException(status_code=404, detail="Cámara no encontrada")
+    try:
+        return ONVIFNetworkConfigurator.get_network_info(cam)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"La cámara no respondió consulta de red ONVIF: {exc}",
+        )
+
+
+@router.post("/{cam_id}/network/static-ip")
+def set_camera_static_ip(cam_id: str, body: StaticIPRequest, request: Request):
+    repo = request.app.state.nvr.cam_repo
+    cam = next((c for c in repo.get_all() if c.id == cam_id), None)
+    if not cam:
+        raise HTTPException(status_code=404, detail="Cámara no encontrada")
+
+    old_ip = cam.ptz.host
+    try:
+        ONVIFNetworkConfigurator.set_static_ip(
+            cam, body.interface_token, body.ip_address, body.prefix_length, body.gateway
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"El firmware bloqueó el cambio de IP por ONVIF ({exc}). "
+                "Usa la dirección MAC mostrada para reservar la IP en tu router."
+            ),
+        )
+
+    if old_ip and old_ip != body.ip_address:
+        cam.ptz.host = body.ip_address
+        cam.rtsp_url = cam.rtsp_url.replace(old_ip, body.ip_address)
+        repo.save(cam)
+        request.app.state.nvr.reload_cameras()
+
+    return {"ok": True, "camera": cam.model_dump()}
+
+
+@router.get("/{cam_id}/stream")
+def stream_mjpeg(
+    cam_id: str,
+    request: Request,
+    quality: str = Query("auto", description="Perfil de calidad: auto, low, sd, hd, fhd"),
+):
+    nvr = request.app.state.nvr
+    worker = nvr.workers.get(cam_id)
+    if not worker:
+        raise HTTPException(status_code=404, detail="Cámara no encontrada")
+
+    profile = resolve_stream_profile(quality)
+
+    async def gen():
+        last_sent_seq = -1
+        while not getattr(nvr, "is_stopping", False):
+            if await request.is_disconnected():
+                break
+
+            if hasattr(worker, "get_annotated_with_seq"):
+                frame, seq = worker.get_annotated_with_seq()
+            else:
+                frame = worker.get_annotated_frame()
+                seq = last_sent_seq + 1 if frame is not None else -1
+
+            if frame is not None and seq != last_sent_seq:
+                jpeg_bytes = stream_frame_cache.get_encoded_jpeg(cam_id, frame, seq, profile)
+                if jpeg_bytes:
+                    last_sent_seq = seq
+                    yield (
+                        b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                        + str(len(jpeg_bytes)).encode("ascii")
+                        + b"\r\n\r\n"
+                        + jpeg_bytes
+                        + b"\r\n"
+                    )
+            await asyncio.sleep(profile.frame_interval_sec)
+
+    headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "X-Accel-Buffering": "no",
+        "X-Stream-Quality": profile.key,
+    }
+    return StreamingResponse(
+        gen(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers=headers,
+    )
