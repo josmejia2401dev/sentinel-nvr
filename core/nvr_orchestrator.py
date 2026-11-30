@@ -101,6 +101,7 @@ class NVROrchestrator:
             self.auto_tracker,
             self.face_identifier,
             self.event_manager.handle_detections,
+            on_active_frame=self.event_manager.feed_active_frame,
         )
 
     def start(self) -> None:
@@ -111,7 +112,6 @@ class NVROrchestrator:
         self.inference_engine.start()
 
     def reconnect_camera(self, cam_id: str) -> bool:
-        """Reinicia únicamente el worker RTSP de la cámara indicada."""
         with self._reload_lock:
             cfg = self.configs.get(cam_id)
             if not cfg:
@@ -132,7 +132,6 @@ class NVROrchestrator:
             return True
 
     def reload_cameras(self) -> None:
-        """Recarga cámaras en caliente SIN cortar el stream RTSP si la URL no cambió."""
         with self._reload_lock:
             active_list = self.cam_repo.get_all(only_enabled=True)
             new_configs = {c.id: c for c in active_list}

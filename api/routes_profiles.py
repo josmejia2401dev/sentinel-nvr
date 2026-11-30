@@ -139,9 +139,10 @@ def delete_profile_embedding(profile_id: str, embedding_id: str, request: Reques
 
 @router.put("/{profile_id}")
 def update_profile(profile_id: str, updates: ProfileUpdate, request: Request):
-    r = request.app.state.nvr.fac_repo
+    nvr = request.app.state.nvr
     d = {k: v for k, v in updates.model_dump().items() if v is not None}
-    r.update_profile(profile_id, d)
+    nvr.fac_repo.update_profile(profile_id, d)
+    nvr.face_identifier.reload_known_faces()
     return {"ok": True}
 
 

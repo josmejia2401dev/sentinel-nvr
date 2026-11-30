@@ -16,7 +16,8 @@ logger = logging.getLogger("FaceIdentifier")
 KNOWN_CATEGORIES = {"household", "known", "dangerous"}
 MAX_MANUAL_EMBEDDINGS = 10
 MAX_AUTO_EMBEDDINGS = 8
-MANUAL_ANCHOR_MIN_SIM = 0.52
+MANUAL_ANCHOR_MIN_SIM = 0.45
+AUTO_LEARN_COOLDOWN_SEC = 15.0
 
 
 @dataclass
@@ -50,6 +51,7 @@ class FaceIdentifier:
         self._manual_embeddings: Dict[str, np.ndarray] = {}
         self._auto_embeddings: Dict[str, np.ndarray] = {}
         self._profiles_cache: Dict[str, dict] = {}
+        self._last_auto_learn_ts: Dict[str, float] = {}
         self._lock = threading.Lock()
 
         self._load_models()
@@ -63,7 +65,7 @@ class FaceIdentifier:
         for url, path in [(det_url, det_path), (rec_url, rec_path)]:
             if not path.exists():
                 urllib.request.urlretrieve(url, str(path))
-        self._detector = cv2.FaceDetectorYN.create(str(det_path), "", (320, 320), 0.72, 0.3, 5000)
+        self._detector = cv2.FaceDetectorYN.create(str(det_path), "", (320, 320), 0.65, 0.3, 5000)
         self._recognizer = cv2.FaceRecognizerSF.create(str(rec_path), "")
 
     def reload_known_faces(self) -> int:
@@ -76,7 +78,7 @@ class FaceIdentifier:
             total = len(self._manual_embeddings) + len(self._auto_embeddings)
         logger.info(
             f"Pool facial cargado en RAM: {len(self._manual_embeddings)} manuales, "
-            f"{len(self._auto_embeddings)} automáticos."
+            f"{len(self._auto_embeddings)} automáticos ({len(profiles_map)} perfiles)."
         )
         return total
 
@@ -99,7 +101,6 @@ class FaceIdentifier:
     def _crop_portrait(
         frame: np.ndarray, fx: int, fy: int, fw: int, fh: int, max_size: int = 256
     ) -> Tuple[np.ndarray, BoundingBox]:
-        """Recorta únicamente el rostro individual con un margen tipo retrato."""
         img_h, img_w = frame.shape[:2]
         pad_x = int(fw * 0.35)
         pad_y_top = int(fh * 0.45)
@@ -120,12 +121,10 @@ class FaceIdentifier:
         return portrait, BoundingBox(cx1, cy1, cx2, cy2)
 
     def _match_embedding(self, feat: np.ndarray) -> Tuple[Optional[str], float, str]:
-        """Búsqueda jerárquica en 2 fases: primero fotos manuales, luego capturas automáticas."""
         with self._lock:
             manual_items = list(self._manual_embeddings.items())
             auto_items = list(self._auto_embeddings.items())
 
-        # Fase 1: Buscar coincidencia en fotos manuales
         best_manual_pid: Optional[str] = None
         best_manual_score = 0.0
         for key, known_feat in manual_items:
@@ -137,7 +136,6 @@ class FaceIdentifier:
         if best_manual_score >= self.cosine_threshold and best_manual_pid:
             return best_manual_pid, best_manual_score, "manual"
 
-        # Fase 2: Respaldo en capturas automáticas si ninguna foto manual superó el umbral
         best_auto_pid: Optional[str] = None
         best_auto_score = 0.0
         for key, known_feat in auto_items:
@@ -152,7 +150,6 @@ class FaceIdentifier:
         return None, max(best_manual_score, best_auto_score), "none"
 
     def _max_similarity_against_manual(self, profile_id: str, feat: np.ndarray) -> float:
-        """Similitud máxima del vector contra las fotos manuales de un perfil específico."""
         prefix = f"{profile_id}::"
         with self._lock:
             profile_manuals = [
@@ -165,15 +162,21 @@ class FaceIdentifier:
             for m_vec in profile_manuals
         )
 
+    def _save_thumb(self, filename: str, portrait: np.ndarray, quality: int = 92) -> str:
+        self.thumbs_dir.mkdir(parents=True, exist_ok=True)
+        thumb_abs = self.thumbs_dir / filename
+        cv2.imwrite(str(thumb_abs), portrait, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        return f"faces/thumbs/{filename}"
+
     def identify_faces_in_frame(
         self, hd_frame: np.ndarray, person_boxes_hd: List[BoundingBox]
     ) -> List[IdentifiedFace]:
-        """Detecta rostros en vivo, prioriza fotos manuales y actualiza solo el pool automático."""
         if not person_boxes_hd or hd_frame is None or hd_frame.size == 0:
             return []
 
         hd_h, hd_w = hd_frame.shape[:2]
         with self._lock:
+            self._detector.setScoreThreshold(0.68)
             self._detector.setInputSize((hd_w, hd_h))
             _, faces = self._detector.detect(hd_frame)
 
@@ -183,21 +186,26 @@ class FaceIdentifier:
         now = time.time()
         with self._lock:
             profiles = dict(self._profiles_cache)
+        if not profiles:
+            profiles = {p["id"]: p for p in self.repo.get_all_profiles()}
+            with self._lock:
+                self._profiles_cache = dict(profiles)
+
         identified: List[IdentifiedFace] = []
 
         for face in faces:
             det_score = float(face[-1])
-            if det_score < 0.78:
+            if det_score < 0.70:
                 continue
 
             fx, fy, fw, fh = map(int, face[:4])
-            if fw < 40 or fh < 40:
+            if fw < 32 or fh < 32:
                 continue
 
             fcx, fcy = fx + fw // 2, fy + fh // 2
             belongs_to_person = any(
-                (b.x1 - int(fw * 0.35)) <= fcx <= (b.x2 + int(fw * 0.35))
-                and (b.y1 - int(fh * 0.65)) <= fcy <= b.y2
+                (b.x1 - int(fw * 0.40)) <= fcx <= (b.x2 + int(fw * 0.40))
+                and (b.y1 - int(fh * 0.70)) <= fcy <= b.y2
                 for b in person_boxes_hd
             )
             if not belongs_to_person:
@@ -208,7 +216,7 @@ class FaceIdentifier:
                 continue
 
             quality = self._get_quality_score(portrait)
-            if quality < 40.0:
+            if quality < 25.0:
                 continue
 
             with self._lock:
@@ -220,12 +228,14 @@ class FaceIdentifier:
             if best_score >= self.cosine_threshold and best_match_pid and best_match_pid in profiles:
                 p = profiles[best_match_pid]
                 p["last_seen"] = now
-                p["seen_count"] += 1
+                p["seen_count"] = int(p.get("seen_count", 0)) + 1
 
-                # Auto-aprendizaje protegido: solo guarda en pool 'auto' y anclado a las fotos 'manual'
-                has_manual = p.get("manual_count", 0) > 0
+                has_manual = int(p.get("manual_count", 0)) > 0
+                last_learn = self._last_auto_learn_ts.get(p["id"], 0.0)
+                cooldown_ok = (now - last_learn) >= AUTO_LEARN_COOLDOWN_SEC
+
                 can_learn = False
-                if p["auto_learn"] and self.cosine_threshold <= best_score < 0.84:
+                if p.get("auto_learn", True) and cooldown_ok and self.cosine_threshold <= best_score < 0.88:
                     if has_manual:
                         manual_sim = self._max_similarity_against_manual(p["id"], feat)
                         can_learn = manual_sim >= MANUAL_ANCHOR_MIN_SIM
@@ -234,18 +244,18 @@ class FaceIdentifier:
 
                 if can_learn:
                     emb_id = f"emb_{uuid.uuid4().hex[:8]}"
-                    thumb_rel = f"faces/thumbs/{best_match_pid}_{emb_id}.jpg"
-                    thumb_abs = Path("storage") / thumb_rel
-                    thumb_abs.parent.mkdir(parents=True, exist_ok=True)
-                    cv2.imwrite(str(thumb_abs), portrait, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-
+                    thumb_rel = self._save_thumb(f"{best_match_pid}_{emb_id}.jpg", portrait, 92)
                     self.repo.save_embedding(
                         emb_id, best_match_pid, feat, thumb_rel, quality, source="auto"
                     )
                     self.repo.trim_source_embeddings(
                         best_match_pid, "auto", keep_limit=MAX_AUTO_EMBEDDINGS
                     )
+                    self._last_auto_learn_ts[p["id"]] = now
                     self.reload_known_faces()
+                    logger.info(
+                        f"Captura automática guardada para '{p['name']}' (sim={best_score:.2f}, q={quality:.1f})."
+                    )
 
                 self.repo.update_profile(p["id"], {"last_seen": now, "seen_count": p["seen_count"]})
                 identified.append(
@@ -261,10 +271,7 @@ class FaceIdentifier:
             else:
                 new_id = f"prof_{uuid.uuid4().hex[:8]}"
                 emb_id = f"emb_{uuid.uuid4().hex[:8]}"
-                thumb_rel = f"faces/thumbs/{new_id}_{emb_id}.jpg"
-                thumb_abs = Path("storage") / thumb_rel
-                thumb_abs.parent.mkdir(parents=True, exist_ok=True)
-                cv2.imwrite(str(thumb_abs), portrait, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+                thumb_rel = self._save_thumb(f"{new_id}_{emb_id}.jpg", portrait, 92)
 
                 new_p = {
                     "id": new_id,
@@ -283,11 +290,14 @@ class FaceIdentifier:
                 }
                 self.repo.save_profile(new_p)
                 self.repo.save_embedding(emb_id, new_id, feat, thumb_rel, quality, source="auto")
+                self._last_auto_learn_ts[new_id] = now
                 with self._lock:
                     self._auto_embeddings[f"{new_id}::{emb_id}"] = feat
-                profiles[new_id] = new_p
-                with self._lock:
                     self._profiles_cache[new_id] = new_p
+                profiles[new_id] = new_p
+                logger.info(
+                    f"Nuevo rostro desconocido registrado: {new_p['name']} (det={det_score:.2f}, q={quality:.1f})."
+                )
 
                 identified.append(
                     IdentifiedFace(
@@ -303,7 +313,6 @@ class FaceIdentifier:
         return identified
 
     def _detect_best_face_in_upload(self, img: np.ndarray) -> Optional[np.ndarray]:
-        """Detecta el rostro principal añadiendo margen externo para que recortes cerrados no fallen."""
         ih, iw = img.shape[:2]
         pad_x = int(iw * 0.45)
         pad_y = int(ih * 0.45)
@@ -314,7 +323,7 @@ class FaceIdentifier:
             self._detector.setScoreThreshold(0.58)
             self._detector.setInputSize((pw, ph))
             _, faces = self._detector.detect(padded)
-            self._detector.setScoreThreshold(0.72)
+            self._detector.setScoreThreshold(0.68)
 
         if faces is None or len(faces) == 0:
             return None
@@ -356,7 +365,6 @@ class FaceIdentifier:
     def extract_and_enroll_images(
         self, profile_id: str, image_items: List[Tuple[str, bytes]]
     ) -> dict:
-        """Guarda fotos subidas por el usuario en el pool protegido 'manual'."""
         added = 0
         errors: List[str] = []
 
@@ -405,10 +413,7 @@ class FaceIdentifier:
 
             quality = max(self._get_quality_score(portrait), 120.0)
             emb_id = f"emb_{uuid.uuid4().hex[:8]}"
-            thumb_rel = f"faces/thumbs/{profile_id}_{emb_id}.jpg"
-            thumb_abs = Path("storage") / thumb_rel
-            thumb_abs.parent.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(thumb_abs), portrait, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+            thumb_rel = self._save_thumb(f"{profile_id}_{emb_id}.jpg", portrait, 95)
 
             self.repo.save_embedding(
                 emb_id, profile_id, feat, thumb_rel, quality, source="manual"

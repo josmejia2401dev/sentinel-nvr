@@ -1,7 +1,9 @@
+from collections import deque
 import logging
 import os
 import threading
-from typing import Optional, Tuple
+import time
+from typing import Deque, Optional, Tuple
 import cv2
 import numpy as np
 from core.interfaces import IVideoSource
@@ -21,6 +23,10 @@ class CameraWorker(IVideoSource):
         self._annotated_frame: Optional[np.ndarray] = None
         self._raw_seq: int = 0
         self._annotated_seq: int = 0
+        self._frame_width: int = 0
+        self._frame_height: int = 0
+        self._last_frame_ts: float = 0.0
+        self._rtsp_timestamps: Deque[float] = deque(maxlen=60)
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._connected = False
@@ -67,20 +73,47 @@ class CameraWorker(IVideoSource):
                         break
                     ok, frame = cap.retrieve()
                     if ok and frame is not None:
+                        now = time.time()
+                        fh, fw = frame.shape[:2]
                         with self._lock:
                             self._raw_frame = frame
                             self._raw_seq += 1
+                            self._frame_width = int(fw)
+                            self._frame_height = int(fh)
+                            self._last_frame_ts = now
+                            self._rtsp_timestamps.append(now)
             finally:
                 cap.release()
 
             self._stop_event.wait(0.3)
+
+    def get_stats(self) -> dict:
+        now = time.time()
+        with self._lock:
+            cutoff = now - 2.0
+            while self._rtsp_timestamps and self._rtsp_timestamps[0] < cutoff:
+                self._rtsp_timestamps.popleft()
+            count = len(self._rtsp_timestamps)
+            if count >= 2:
+                span = max(0.25, self._rtsp_timestamps[-1] - self._rtsp_timestamps[0])
+                rtsp_fps = round((count - 1) / span, 1)
+            else:
+                rtsp_fps = 0.0
+
+            age = round(now - self._last_frame_ts, 2) if self._last_frame_ts > 0 else -1.0
+            return {
+                "connected": self._connected,
+                "rtsp_fps": rtsp_fps,
+                "width": self._frame_width,
+                "height": self._frame_height,
+                "last_frame_age_sec": age,
+            }
 
     def get_frame(self) -> Optional[np.ndarray]:
         with self._lock:
             return self._raw_frame.copy() if self._raw_frame is not None else None
 
     def get_frame_with_seq(self) -> Tuple[Optional[np.ndarray], int]:
-        """Devuelve referencia inmutable del último frame crudo junto a su secuencia."""
         with self._lock:
             return self._raw_frame, self._raw_seq
 
@@ -103,7 +136,6 @@ class CameraWorker(IVideoSource):
             return self._raw_frame.copy() if self._raw_frame is not None else None
 
     def get_annotated_with_seq(self) -> Tuple[Optional[np.ndarray], int]:
-        """Devuelve el último frame anotado (o crudo) y su secuencia para caché de stream."""
         with self._lock:
             if self._annotated_frame is not None:
                 return self._annotated_frame, self._annotated_seq

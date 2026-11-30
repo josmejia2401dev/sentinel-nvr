@@ -97,11 +97,9 @@ def create_app(
     for d in ["storage/snapshots", "storage/clips", "storage/models", "storage/faces/thumbs"]:
         Path(d).mkdir(parents=True, exist_ok=True)
 
-    # Media montado bajo prefijo principal (/api/v1/sentinel/media) y alias legacy (/media)
     app.mount(MEDIA_PREFIX, StaticFiles(directory="storage"), name="sentinel_media")
     app.mount(LEGACY_MEDIA_PREFIX, StaticFiles(directory="storage"), name="media")
 
-    # API montada bajo prefijo principal (/api/v1/sentinel) y alias legacy (/api)
     app.include_router(_build_api_bundle(API_PREFIX))
     if LEGACY_API_PREFIX != API_PREFIX:
         app.include_router(_build_api_bundle(LEGACY_API_PREFIX))
@@ -125,9 +123,9 @@ def create_app(
             return await call_next(r)
 
         if r.url.path.startswith(protected_prefixes):
-            if r.app.state.session_mgr.enabled and not r.app.state.session_mgr.validate_token(
-                r.cookies.get("session")
-            ):
+            mgr = r.app.state.session_mgr
+            token = mgr.extract_token_from_request(r)
+            if mgr.enabled and not mgr.validate_token(token):
                 return JSONResponse({"detail": "No autenticado"}, status_code=401)
         return await call_next(r)
 

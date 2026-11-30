@@ -1,7 +1,7 @@
 import logging
 import threading
 import time
-from typing import Callable, Dict, List
+from typing import Callable, Dict, List, Optional
 import cv2
 import numpy as np
 from ultralytics import YOLO
@@ -14,10 +14,10 @@ from domain.models import BoundingBox, CameraConfig, Detection
 logger = logging.getLogger("InferenceEngine")
 
 CATEGORY_COLORS_BGR = {
-    "household": (80, 230, 0),     # Verde
-    "known": (255, 160, 0),        # Azul
-    "unidentified": (0, 180, 255), # Ámbar
-    "dangerous": (0, 0, 255),      # Rojo
+    "household": (80, 230, 0),
+    "known": (255, 160, 0),
+    "unidentified": (0, 180, 255),
+    "dangerous": (0, 0, 255),
 }
 
 CATEGORY_PRIORITY = {
@@ -27,8 +27,8 @@ CATEGORY_PRIORITY = {
     "household": 1,
 }
 
-# Fotogramas consecutivos requeridos para confirmar presencia real y evitar parpadeos de objetos
-CONFIRM_STREAK_REQUIRED = 5
+PERSON_CONFIRM_STREAK = 2
+MOTION_CONFIRM_STREAK = 4
 
 
 class InferenceEngine:
@@ -43,6 +43,7 @@ class InferenceEngine:
         auto_tracker: AutoTracker,
         face_identifier: FaceIdentifier,
         on_detections: Callable[[str, np.ndarray, List[Detection], bool], None],
+        on_active_frame: Optional[Callable[[str, np.ndarray], None]] = None,
     ):
         logger.info(f"Cargando modelo YOLO: {model_path}")
         self._model = YOLO(model_path)
@@ -54,6 +55,7 @@ class InferenceEngine:
         self._tracker = auto_tracker
         self._face_identifier = face_identifier
         self._on_detections = on_detections
+        self._on_active_frame = on_active_frame
         self._motion_detectors = {
             cam_id: MotionDetector(cfg.detection.min_motion_area)
             for cam_id, cfg in configs.items()
@@ -100,204 +102,215 @@ class InferenceEngine:
             processed_any = False
             current_workers = list(self._workers.items())
             for cam_id, worker in current_workers:
-                cfg = self._configs.get(cam_id)
-                if not cfg or not worker.is_connected:
-                    continue
-
-                if hasattr(worker, "get_frame_with_seq"):
-                    hd, seq = worker.get_frame_with_seq()
-                    if hd is None or seq == self._last_frame_seq.get(cam_id, -1):
-                        continue
-                    self._last_frame_seq[cam_id] = seq
-                    small = cv2.resize(hd, (self._inf_w, self._inf_h), interpolation=cv2.INTER_LINEAR)
-                else:
-                    small = worker.get_inference_frame(self._inf_w, self._inf_h)
-                    hd = worker.get_frame()
-                    if small is None or hd is None:
+                try:
+                    cfg = self._configs.get(cam_id)
+                    if not cfg or not worker.is_connected:
                         continue
 
-                processed_any = True
-                self._tracker.ensure_home_snapshot(cam_id, hd)
+                    if hasattr(worker, "get_frame_with_seq"):
+                        hd, seq = worker.get_frame_with_seq()
+                        if hd is None or seq == self._last_frame_seq.get(cam_id, -1):
+                            continue
+                        self._last_frame_seq[cam_id] = seq
+                        small = cv2.resize(hd, (self._inf_w, self._inf_h), interpolation=cv2.INTER_LINEAR)
+                    else:
+                        small = worker.get_inference_frame(self._inf_w, self._inf_h)
+                        hd = worker.get_frame()
+                        if small is None or hd is None:
+                            continue
 
-                hd_h, hd_w = hd.shape[:2]
-                det_cfg = cfg.detection
+                    processed_any = True
+                    self._tracker.ensure_home_snapshot(cam_id, hd)
 
-                results = self._model.predict(
-                    small, classes=det_cfg.classes, conf=det_cfg.min_confidence, verbose=False
-                )
+                    hd_h, hd_w = hd.shape[:2]
+                    det_cfg = cfg.detection
 
-                raw_boxes = []
-                for res in results:
-                    for box in res.boxes:
-                        x1, y1, x2, y2 = map(int, box.xyxy[0])
-                        bbox_inf = BoundingBox(x1, y1, x2, y2)
-                        if self._point_in_roi(bbox_inf.foot_point, det_cfg.roi_polygon):
-                            bbox_hd = bbox_inf.scale_to(self._inf_w, self._inf_h, hd_w, hd_h)
-                            raw_boxes.append(
-                                (
-                                    int(box.cls[0]),
-                                    res.names.get(int(box.cls[0]), "persona"),
-                                    float(box.conf[0]),
-                                    bbox_inf,
-                                    bbox_hd,
+                    results = self._model.predict(
+                        small, classes=det_cfg.classes, conf=det_cfg.min_confidence, verbose=False
+                    )
+
+                    raw_boxes = []
+                    for res in results:
+                        for box in res.boxes:
+                            x1, y1, x2, y2 = map(int, box.xyxy[0])
+                            bbox_inf = BoundingBox(x1, y1, x2, y2)
+                            if self._point_in_roi(bbox_inf.foot_point, det_cfg.roi_polygon):
+                                bbox_hd = bbox_inf.scale_to(self._inf_w, self._inf_h, hd_w, hd_h)
+                                raw_boxes.append(
+                                    (
+                                        int(box.cls[0]),
+                                        res.names.get(int(box.cls[0]), "persona"),
+                                        float(box.conf[0]),
+                                        bbox_inf,
+                                        bbox_hd,
+                                    )
                                 )
+
+                    person_boxes_hd = [item[4] for item in raw_boxes]
+                    identified_faces: List[IdentifiedFace] = (
+                        self._face_identifier.identify_faces_in_frame(hd, person_boxes_hd)
+                        if person_boxes_hd
+                        else []
+                    )
+
+                    body_only_min_conf = max(float(det_cfg.min_confidence), 0.65)
+
+                    valid: List[Detection] = []
+                    for cls_id, label, conf, bbox_inf, bbox_hd in raw_boxes:
+                        matched_faces = [
+                            f
+                            for f in identified_faces
+                            if (bbox_hd.x1 - int((f.face_bbox_hd.x2 - f.face_bbox_hd.x1) * 0.35))
+                            <= f.face_bbox_hd.center[0]
+                            <= (bbox_hd.x2 + int((f.face_bbox_hd.x2 - f.face_bbox_hd.x1) * 0.35))
+                            and (bbox_hd.y1 - int((f.face_bbox_hd.y2 - f.face_bbox_hd.y1) * 0.65))
+                            <= f.face_bbox_hd.center[1]
+                            <= bbox_hd.y2
+                        ]
+
+                        if not matched_faces and conf < body_only_min_conf:
+                            continue
+
+                        face_box_inf = None
+                        if matched_faces:
+                            top_face = max(
+                                matched_faces,
+                                key=lambda f: (
+                                    CATEGORY_PRIORITY.get(f.category, 0),
+                                    f.face_bbox_hd.area,
+                                ),
                             )
+                            unique_names = list(dict.fromkeys(f.person_name for f in matched_faces))
+                            person_name = ", ".join(unique_names)
+                            is_known = any(f.is_known for f in matched_faces)
+                            category = top_face.category
+                            face_box_inf = top_face.face_bbox_hd.scale_to(
+                                hd_w, hd_h, self._inf_w, self._inf_h
+                            )
+                        else:
+                            person_name = "Desconocido"
+                            is_known = False
+                            category = "unidentified"
 
-                person_boxes_hd = [item[4] for item in raw_boxes]
-                identified_faces: List[IdentifiedFace] = (
-                    self._face_identifier.identify_faces_in_frame(hd, person_boxes_hd)
-                    if person_boxes_hd
-                    else []
-                )
+                        valid.append(
+                            Detection(
+                                class_id=cls_id,
+                                label=label,
+                                confidence=conf,
+                                bbox_inf=bbox_inf,
+                                bbox_hd=bbox_hd,
+                                is_known=is_known,
+                                person_name=person_name,
+                                category=category,
+                                face_bbox_inf=face_box_inf,
+                            )
+                        )
 
-                body_only_min_conf = max(float(det_cfg.min_confidence), 0.72)
+                    motion_box = None
+                    if det_cfg.detect_motion and not valid:
+                        detector = self._motion_detectors.get(cam_id)
+                        if detector:
+                            motion_box = detector.detect(small, det_cfg.roi_polygon)
 
-                valid: List[Detection] = []
-                for cls_id, label, conf, bbox_inf, bbox_hd in raw_boxes:
-                    matched_faces = [
-                        f
-                        for f in identified_faces
-                        if (bbox_hd.x1 - int((f.face_bbox_hd.x2 - f.face_bbox_hd.x1) * 0.35))
-                        <= f.face_bbox_hd.center[0]
-                        <= (bbox_hd.x2 + int((f.face_bbox_hd.x2 - f.face_bbox_hd.x1) * 0.35))
-                        and (bbox_hd.y1 - int((f.face_bbox_hd.y2 - f.face_bbox_hd.y1) * 0.65))
-                        <= f.face_bbox_hd.center[1]
-                        <= bbox_hd.y2
-                    ]
+                    has_activity = bool(valid) or (motion_box is not None)
+                    if has_activity:
+                        streak = min(10, self._confirm_streak.get(cam_id, 0) + 1)
+                    else:
+                        streak = 0
+                    self._confirm_streak[cam_id] = streak
 
-                    if not matched_faces and conf < body_only_min_conf:
-                        continue
+                    needs_overlay = bool(
+                        valid
+                        or identified_faces
+                        or motion_box is not None
+                        or (det_cfg.roi_polygon and len(det_cfg.roi_polygon) >= 3)
+                    )
+                    ann_hd = hd.copy() if needs_overlay else hd
 
-                    face_box_inf = None
-                    if matched_faces:
-                        top_face = max(
-                            matched_faces,
-                            key=lambda f: (
-                                CATEGORY_PRIORITY.get(f.category, 0),
-                                f.face_bbox_hd.area,
+                    if det_cfg.roi_polygon and len(det_cfg.roi_polygon) >= 3:
+                        sx, sy = hd_w / float(self._inf_w), hd_h / float(self._inf_h)
+                        pts = np.array(
+                            [[int(x * sx), int(y * sy)] for x, y in det_cfg.roi_polygon],
+                            dtype=np.int32,
+                        )
+                        cv2.polylines(ann_hd, [pts], isClosed=True, color=(255, 200, 0), thickness=2)
+
+                    for d in valid:
+                        b = d.bbox_hd
+                        color = CATEGORY_COLORS_BGR.get(d.category or "unidentified", (0, 180, 255))
+                        cv2.rectangle(ann_hd, (b.x1, b.y1), (b.x2, b.y2), color, 2)
+                        cv2.putText(
+                            ann_hd,
+                            f"{d.person_name} ({d.confidence:.0%})",
+                            (b.x1, max(20, b.y1 - 8)),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.65,
+                            color,
+                            2,
+                        )
+
+                    for f in identified_faces:
+                        fb = f.face_bbox_hd
+                        fcolor = CATEGORY_COLORS_BGR.get(f.category, (0, 180, 255))
+                        cv2.rectangle(ann_hd, (fb.x1, fb.y1), (fb.x2, fb.y2), fcolor, 2)
+
+                    if motion_box is not None:
+                        mb_hd = motion_box.scale_to(self._inf_w, self._inf_h, hd_w, hd_h)
+                        cv2.rectangle(ann_hd, (mb_hd.x1, mb_hd.y1), (mb_hd.x2, mb_hd.y2), (0, 215, 255), 2)
+                        cv2.putText(
+                            ann_hd,
+                            "Movimiento",
+                            (mb_hd.x1, max(20, mb_hd.y1 - 8)),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.6,
+                            (0, 215, 255),
+                            2,
+                        )
+
+                    worker.set_annotated_frame(ann_hd)
+
+                    # Continuar grabando frames mientras el clip activo siga abierto (ventana de 30s)
+                    if self._on_active_frame is not None:
+                        self._on_active_frame(cam_id, ann_hd)
+
+                    if valid and streak >= PERSON_CONFIRM_STREAK:
+                        primary = max(
+                            valid,
+                            key=lambda x: (
+                                CATEGORY_PRIORITY.get(x.category or "unidentified", 0),
+                                x.bbox_inf.area,
                             ),
                         )
-                        unique_names = list(dict.fromkeys(f.person_name for f in matched_faces))
-                        person_name = ", ".join(unique_names)
-                        is_known = any(f.is_known for f in matched_faces)
-                        category = top_face.category
-                        face_box_inf = top_face.face_bbox_hd.scale_to(
-                            hd_w, hd_h, self._inf_w, self._inf_h
-                        )
-                    else:
-                        person_name = "Desconocido"
-                        is_known = False
-                        category = "unidentified"
-
-                    valid.append(
-                        Detection(
-                            class_id=cls_id,
-                            label=label,
-                            confidence=conf,
-                            bbox_inf=bbox_inf,
-                            bbox_hd=bbox_hd,
-                            is_known=is_known,
-                            person_name=person_name,
-                            category=category,
-                            face_bbox_inf=face_box_inf,
-                        )
-                    )
-
-                motion_box = None
-                if det_cfg.detect_motion and not valid:
-                    detector = self._motion_detectors.get(cam_id)
-                    if detector:
-                        motion_box = detector.detect(small, det_cfg.roi_polygon)
-
-                has_activity = bool(valid) or (motion_box is not None)
-                if has_activity:
-                    streak = min(CONFIRM_STREAK_REQUIRED + 5, self._confirm_streak.get(cam_id, 0) + 1)
-                else:
-                    streak = 0
-                self._confirm_streak[cam_id] = streak
-
-                needs_overlay = bool(valid or identified_faces or motion_box is not None or (det_cfg.roi_polygon and len(det_cfg.roi_polygon) >= 3))
-                ann_hd = hd.copy() if needs_overlay else hd
-
-                if det_cfg.roi_polygon and len(det_cfg.roi_polygon) >= 3:
-                    sx, sy = hd_w / float(self._inf_w), hd_h / float(self._inf_h)
-                    pts = np.array(
-                        [[int(x * sx), int(y * sy)] for x, y in det_cfg.roi_polygon],
-                        dtype=np.int32,
-                    )
-                    cv2.polylines(ann_hd, [pts], isClosed=True, color=(255, 200, 0), thickness=2)
-
-                for d in valid:
-                    b = d.bbox_hd
-                    color = CATEGORY_COLORS_BGR.get(d.category or "unidentified", (0, 180, 255))
-                    cv2.rectangle(ann_hd, (b.x1, b.y1), (b.x2, b.y2), color, 2)
-                    cv2.putText(
-                        ann_hd,
-                        f"{d.person_name} ({d.confidence:.0%})",
-                        (b.x1, max(20, b.y1 - 8)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.65,
-                        color,
-                        2,
-                    )
-
-                for f in identified_faces:
-                    fb = f.face_bbox_hd
-                    fcolor = CATEGORY_COLORS_BGR.get(f.category, (0, 180, 255))
-                    cv2.rectangle(ann_hd, (fb.x1, fb.y1), (fb.x2, fb.y2), fcolor, 2)
-
-                if motion_box is not None:
-                    mb_hd = motion_box.scale_to(self._inf_w, self._inf_h, hd_w, hd_h)
-                    cv2.rectangle(ann_hd, (mb_hd.x1, mb_hd.y1), (mb_hd.x2, mb_hd.y2), (0, 215, 255), 2)
-                    cv2.putText(
-                        ann_hd,
-                        "Movimiento",
-                        (mb_hd.x1, max(20, mb_hd.y1 - 8)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.6,
-                        (0, 215, 255),
-                        2,
-                    )
-
-                worker.set_annotated_frame(ann_hd)
-
-                if valid and streak >= 2:
-                    primary = max(
-                        valid,
-                        key=lambda x: (
-                            CATEGORY_PRIORITY.get(x.category or "unidentified", 0),
-                            x.bbox_inf.area,
-                        ),
-                    )
-                    if primary.face_bbox_inf is not None:
-                        self._tracker.track_target(
-                            cam_id,
-                            primary.face_bbox_inf,
-                            self._inf_w,
-                            self._inf_h,
-                            target_mode="face",
-                        )
-                    else:
-                        self._tracker.track_target(
-                            cam_id,
-                            primary.bbox_inf,
-                            self._inf_w,
-                            self._inf_h,
-                            target_mode="person",
-                        )
-                    if streak >= CONFIRM_STREAK_REQUIRED:
+                        if primary.face_bbox_inf is not None:
+                            self._tracker.track_target(
+                                cam_id,
+                                primary.face_bbox_inf,
+                                self._inf_w,
+                                self._inf_h,
+                                target_mode="face",
+                            )
+                        else:
+                            self._tracker.track_target(
+                                cam_id,
+                                primary.bbox_inf,
+                                self._inf_w,
+                                self._inf_h,
+                                target_mode="person",
+                            )
                         self._on_detections(cam_id, ann_hd, valid, False)
-                elif motion_box is not None and streak >= 2:
-                    self._tracker.track_target(
-                        cam_id,
-                        motion_box,
-                        self._inf_w,
-                        self._inf_h,
-                        target_mode="motion",
-                    )
-                    if streak >= CONFIRM_STREAK_REQUIRED:
-                        self._on_detections(cam_id, ann_hd, [], True)
-                else:
-                    self._tracker.check_idle_return(cam_id)
+                    elif motion_box is not None and streak >= 2:
+                        self._tracker.track_target(
+                            cam_id,
+                            motion_box,
+                            self._inf_w,
+                            self._inf_h,
+                            target_mode="motion",
+                        )
+                        if streak >= MOTION_CONFIRM_STREAK:
+                            self._on_detections(cam_id, ann_hd, [], True)
+                    else:
+                        self._tracker.check_idle_return(cam_id)
+                except Exception:
+                    logger.exception(f"[{cam_id}] Error procesando fotograma en InferenceEngine")
 
             time.sleep(self._loop_delay if processed_any else 0.05)

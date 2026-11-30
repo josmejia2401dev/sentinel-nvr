@@ -104,6 +104,45 @@ def reconnect_camera(cam_id: str, request: Request):
     return {"ok": True, "camera_id": cam_id}
 
 
+@router.get("/{cam_id}/metrics")
+def get_camera_metrics(cam_id: str, request: Request):
+    nvr = request.app.state.nvr
+    worker = nvr.workers.get(cam_id)
+    if not worker:
+        raise HTTPException(status_code=404, detail="Cámara no encontrada")
+
+    w_stats = (
+        worker.get_stats()
+        if hasattr(worker, "get_stats")
+        else {
+            "connected": worker.is_connected,
+            "rtsp_fps": 0.0,
+            "width": 0,
+            "height": 0,
+            "last_frame_age_sec": -1.0,
+        }
+    )
+    tx_stats = stream_frame_cache.get_transfer_stats(cam_id)
+
+    eff_w = tx_stats["stream_width"] or w_stats["width"]
+    eff_h = tx_stats["stream_height"] or w_stats["height"]
+    resolution = f"{eff_w}x{eff_h}" if eff_w > 0 and eff_h > 0 else "--"
+
+    return {
+        "camera_id": cam_id,
+        "connected": w_stats["connected"],
+        "rtsp_fps": w_stats["rtsp_fps"],
+        "stream_fps": tx_stats["stream_fps"],
+        "width": eff_w,
+        "height": eff_h,
+        "resolution": resolution,
+        "transfer_kb_s": tx_stats["transfer_kb_s"],
+        "bitrate_mbps": tx_stats["bitrate_mbps"],
+        "last_frame_age_sec": w_stats["last_frame_age_sec"],
+        "active_viewers": tx_stats["active_viewers"],
+    }
+
+
 @router.get("/{cam_id}/network")
 def get_camera_network(cam_id: str, request: Request):
     repo = request.app.state.nvr.cam_repo
@@ -164,28 +203,33 @@ def stream_mjpeg(
 
     async def gen():
         last_sent_seq = -1
-        while not getattr(nvr, "is_stopping", False):
-            if await request.is_disconnected():
-                break
+        stream_frame_cache.register_viewer(cam_id)
+        try:
+            while not getattr(nvr, "is_stopping", False):
+                if await request.is_disconnected():
+                    break
 
-            if hasattr(worker, "get_annotated_with_seq"):
-                frame, seq = worker.get_annotated_with_seq()
-            else:
-                frame = worker.get_annotated_frame()
-                seq = last_sent_seq + 1 if frame is not None else -1
+                if hasattr(worker, "get_annotated_with_seq"):
+                    frame, seq = worker.get_annotated_with_seq()
+                else:
+                    frame = worker.get_annotated_frame()
+                    seq = last_sent_seq + 1 if frame is not None else -1
 
-            if frame is not None and seq != last_sent_seq:
-                jpeg_bytes = stream_frame_cache.get_encoded_jpeg(cam_id, frame, seq, profile)
-                if jpeg_bytes:
-                    last_sent_seq = seq
-                    yield (
-                        b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                        + str(len(jpeg_bytes)).encode("ascii")
-                        + b"\r\n\r\n"
-                        + jpeg_bytes
-                        + b"\r\n"
-                    )
-            await asyncio.sleep(profile.frame_interval_sec)
+                if frame is not None and seq != last_sent_seq:
+                    jpeg_bytes = stream_frame_cache.get_encoded_jpeg(cam_id, frame, seq, profile)
+                    if jpeg_bytes:
+                        last_sent_seq = seq
+                        stream_frame_cache.record_sent(cam_id, len(jpeg_bytes))
+                        yield (
+                            b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                            + str(len(jpeg_bytes)).encode("ascii")
+                            + b"\r\n\r\n"
+                            + jpeg_bytes
+                            + b"\r\n"
+                        )
+                await asyncio.sleep(profile.frame_interval_sec)
+        finally:
+            stream_frame_cache.unregister_viewer(cam_id)
 
     headers = {
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
