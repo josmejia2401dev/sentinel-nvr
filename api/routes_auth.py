@@ -2,46 +2,48 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-router = APIRouter(prefix="/auth", tags=["Autenticación"])
+router = APIRouter(prefix="/auth", tags=["Auth"])
 
 
-class LoginRequest(BaseModel):
+class LoginPayload(BaseModel):
     username: str
     password: str
 
 
 @router.post("/login")
-def login(body: LoginRequest, request: Request):
-    mgr = request.app.state.session_mgr
-    if not mgr.verify_credentials(body.username, body.password):
+def login(body: LoginPayload, request: Request):
+    sm = request.app.state.session_mgr
+    if not sm.verify(body.username, body.password):
         raise HTTPException(status_code=401, detail="Usuario o contraseña incorrectos")
-
-    token = mgr.create_session(body.username)
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    )
+    token = sm.create_token()
     resp = JSONResponse({"ok": True, "username": body.username, "token": token})
     resp.set_cookie(
         key="session",
         value=token,
         httponly=True,
         samesite="lax",
+        secure=is_https,
         path="/",
+        max_age=sm.max_age,
     )
     return resp
 
 
 @router.get("/me")
 def me(request: Request):
-    mgr = request.app.state.session_mgr
-    token = mgr.extract_token_from_request(request)
-    if mgr.enabled and not mgr.validate_token(token):
+    sm = request.app.state.session_mgr
+    token = sm.extract_token_from_request(request)
+    if not sm.validate_token(token):
         raise HTTPException(status_code=401, detail="No autenticado")
-    return {"authenticated": True, "username": mgr.username}
+    return {"authenticated": True, "username": sm.current_username}
 
 
 @router.post("/logout")
-def logout(request: Request):
-    mgr = request.app.state.session_mgr
-    token = mgr.extract_token_from_request(request)
-    mgr.revoke_token(token)
+def logout():
     resp = JSONResponse({"ok": True})
     resp.delete_cookie("session", path="/")
     return resp
