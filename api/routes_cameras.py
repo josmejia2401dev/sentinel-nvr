@@ -1,4 +1,5 @@
 import asyncio
+from typing import Optional
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -105,7 +106,11 @@ def reconnect_camera(cam_id: str, request: Request):
 
 
 @router.get("/{cam_id}/metrics")
-def get_camera_metrics(cam_id: str, request: Request):
+def get_camera_metrics(
+    cam_id: str,
+    request: Request,
+    quality: Optional[str] = Query(None, description="Perfil de calidad consultado"),
+):
     nvr = request.app.state.nvr
     worker = nvr.workers.get(cam_id)
     if not worker:
@@ -122,17 +127,26 @@ def get_camera_metrics(cam_id: str, request: Request):
             "last_frame_age_sec": -1.0,
         }
     )
-    tx_stats = stream_frame_cache.get_transfer_stats(cam_id)
+    profile_key = resolve_stream_profile(quality).key if quality else None
+    tx_stats = stream_frame_cache.get_transfer_stats(cam_id, profile_key=profile_key)
 
-    eff_w = tx_stats["stream_width"] or w_stats["width"]
-    eff_h = tx_stats["stream_height"] or w_stats["height"]
+    src_w = int(w_stats.get("width") or 0)
+    src_h = int(w_stats.get("height") or 0)
+    source_resolution = f"{src_w}x{src_h}" if src_w > 0 and src_h > 0 else "--"
+
+    eff_w = tx_stats["stream_width"] or src_w
+    eff_h = tx_stats["stream_height"] or src_h
     resolution = f"{eff_w}x{eff_h}" if eff_w > 0 and eff_h > 0 else "--"
 
     return {
         "camera_id": cam_id,
+        "quality": tx_stats["quality"],
         "connected": w_stats["connected"],
         "rtsp_fps": w_stats["rtsp_fps"],
         "stream_fps": tx_stats["stream_fps"],
+        "source_width": src_w,
+        "source_height": src_h,
+        "source_resolution": source_resolution,
         "width": eff_w,
         "height": eff_h,
         "resolution": resolution,
@@ -203,7 +217,7 @@ def stream_mjpeg(
 
     async def gen():
         last_sent_seq = -1
-        stream_frame_cache.register_viewer(cam_id)
+        stream_frame_cache.register_viewer(cam_id, profile.key)
         try:
             while not getattr(nvr, "is_stopping", False):
                 if await request.is_disconnected():
@@ -219,7 +233,7 @@ def stream_mjpeg(
                     jpeg_bytes = stream_frame_cache.get_encoded_jpeg(cam_id, frame, seq, profile)
                     if jpeg_bytes:
                         last_sent_seq = seq
-                        stream_frame_cache.record_sent(cam_id, len(jpeg_bytes))
+                        stream_frame_cache.record_sent(cam_id, len(jpeg_bytes), profile.key)
                         yield (
                             b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
                             + str(len(jpeg_bytes)).encode("ascii")
@@ -229,7 +243,7 @@ def stream_mjpeg(
                         )
                 await asyncio.sleep(profile.frame_interval_sec)
         finally:
-            stream_frame_cache.unregister_viewer(cam_id)
+            stream_frame_cache.unregister_viewer(cam_id, profile.key)
 
     headers = {
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",

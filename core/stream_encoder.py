@@ -8,12 +8,15 @@ from core.config import StreamQualityProfile
 
 
 class StreamFrameCache:
+    """Codifica JPEG una sola vez por (cámara, perfil, frame_seq) y mide telemetría por perfil."""
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cache: Dict[Tuple[str, str], Tuple[int, bytes, int, int]] = {}
-        self._tx_samples: Dict[str, Deque[Tuple[float, int]]] = {}
-        self._last_output_dim: Dict[str, Tuple[int, int]] = {}
-        self._active_viewers: Dict[str, int] = {}
+        self._tx_samples: Dict[Tuple[str, str], Deque[Tuple[float, int]]] = {}
+        self._last_output_dim: Dict[Tuple[str, str], Tuple[int, int]] = {}
+        self._active_viewers: Dict[Tuple[str, str], int] = {}
+        self._last_profile_by_cam: Dict[str, str] = {}
 
     def get_encoded_jpeg(
         self,
@@ -26,7 +29,8 @@ class StreamFrameCache:
         with self._lock:
             cached = self._cache.get(cache_key)
             if cached is not None and cached[0] == frame_seq:
-                self._last_output_dim[cam_id] = (cached[2], cached[3])
+                self._last_output_dim[cache_key] = (cached[2], cached[3])
+                self._last_profile_by_cam[cam_id] = profile.key
                 return cached[1]
 
         out = frame
@@ -47,39 +51,54 @@ class StreamFrameCache:
         payload = buf.tobytes()
         with self._lock:
             self._cache[cache_key] = (frame_seq, payload, int(out_w), int(out_h))
-            self._last_output_dim[cam_id] = (int(out_w), int(out_h))
+            self._last_output_dim[cache_key] = (int(out_w), int(out_h))
+            self._last_profile_by_cam[cam_id] = profile.key
         return payload
 
-    def register_viewer(self, cam_id: str) -> None:
+    def register_viewer(self, cam_id: str, profile_key: str = "auto") -> None:
+        key = (cam_id, profile_key)
         with self._lock:
-            self._active_viewers[cam_id] = self._active_viewers.get(cam_id, 0) + 1
+            self._active_viewers[key] = self._active_viewers.get(key, 0) + 1
+            self._last_profile_by_cam[cam_id] = profile_key
 
-    def unregister_viewer(self, cam_id: str) -> None:
+    def unregister_viewer(self, cam_id: str, profile_key: str = "auto") -> None:
+        key = (cam_id, profile_key)
         with self._lock:
-            current = self._active_viewers.get(cam_id, 0)
-            self._active_viewers[cam_id] = max(0, current - 1)
+            current = self._active_viewers.get(key, 0)
+            new_val = max(0, current - 1)
+            if new_val == 0:
+                self._active_viewers.pop(key, None)
+            else:
+                self._active_viewers[key] = new_val
 
-    def record_sent(self, cam_id: str, num_bytes: int) -> None:
+    def record_sent(self, cam_id: str, num_bytes: int, profile_key: str = "auto") -> None:
         now = time.time()
+        key = (cam_id, profile_key)
         with self._lock:
-            samples = self._tx_samples.setdefault(cam_id, deque(maxlen=180))
+            samples = self._tx_samples.setdefault(key, deque(maxlen=180))
             samples.append((now, int(num_bytes)))
+            self._last_profile_by_cam[cam_id] = profile_key
 
-    def get_transfer_stats(self, cam_id: str) -> dict:
+    def get_transfer_stats(self, cam_id: str, profile_key: Optional[str] = None) -> dict:
         now = time.time()
         window_sec = 2.0
         with self._lock:
-            samples = self._tx_samples.get(cam_id)
-            viewers = self._active_viewers.get(cam_id, 0)
-            out_w, out_h = self._last_output_dim.get(cam_id, (0, 0))
+            resolved_key = profile_key or self._last_profile_by_cam.get(cam_id, "auto")
+            key = (cam_id, resolved_key)
+            samples = self._tx_samples.get(key)
+            viewers = self._active_viewers.get(key, 0)
+            total_cam_viewers = sum(v for (cid, _), v in self._active_viewers.items() if cid == cam_id)
+            out_w, out_h = self._last_output_dim.get(key, (0, 0))
+
             if not samples:
                 return {
+                    "quality": resolved_key,
                     "transfer_kb_s": 0.0,
                     "bitrate_mbps": 0.0,
                     "stream_fps": 0.0,
                     "stream_width": out_w,
                     "stream_height": out_h,
-                    "active_viewers": viewers,
+                    "active_viewers": total_cam_viewers,
                 }
 
             cutoff = now - window_sec
@@ -88,12 +107,13 @@ class StreamFrameCache:
 
             if not samples:
                 return {
+                    "quality": resolved_key,
                     "transfer_kb_s": 0.0,
                     "bitrate_mbps": 0.0,
                     "stream_fps": 0.0,
                     "stream_width": out_w,
                     "stream_height": out_h,
-                    "active_viewers": viewers,
+                    "active_viewers": total_cam_viewers,
                 }
 
             total_bytes = sum(b for _, b in samples)
@@ -105,20 +125,21 @@ class StreamFrameCache:
             stream_fps = round((len(samples) / span) / divisor, 1)
 
             return {
+                "quality": resolved_key,
                 "transfer_kb_s": kb_s,
                 "bitrate_mbps": mbps,
                 "stream_fps": stream_fps,
                 "stream_width": out_w,
                 "stream_height": out_h,
-                "active_viewers": viewers,
+                "active_viewers": total_cam_viewers,
             }
 
     def clear_camera(self, cam_id: str) -> None:
         with self._lock:
-            for key in [k for k in self._cache if k[0] == cam_id]:
-                self._cache.pop(key, None)
-            self._tx_samples.pop(cam_id, None)
-            self._last_output_dim.pop(cam_id, None)
+            for d in (self._cache, self._tx_samples, self._last_output_dim, self._active_viewers):
+                for key in [k for k in d if k[0] == cam_id]:
+                    d.pop(key, None)
+            self._last_profile_by_cam.pop(cam_id, None)
 
 
 stream_frame_cache = StreamFrameCache()

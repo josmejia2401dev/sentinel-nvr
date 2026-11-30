@@ -1,7 +1,7 @@
 import logging
 import threading
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List
 import cv2
 import numpy as np
 from ultralytics import YOLO
@@ -13,21 +13,37 @@ from domain.models import BoundingBox, CameraConfig, Detection
 
 logger = logging.getLogger("InferenceEngine")
 
+ANIMAL_CLASS_NAMES: Dict[int, str] = {
+    14: "Ave",
+    15: "Gato",
+    16: "Perro",
+    17: "Caballo",
+    18: "Oveja",
+    19: "Vaca",
+    20: "Elefante",
+    21: "Oso",
+    22: "Cebra",
+    23: "Jirafa",
+}
+
 CATEGORY_COLORS_BGR = {
-    "household": (80, 230, 0),
-    "known": (255, 160, 0),
-    "unidentified": (0, 180, 255),
-    "dangerous": (0, 0, 255),
+    "household": (80, 230, 0),     # Verde
+    "known": (255, 160, 0),        # Azul
+    "unidentified": (0, 180, 255), # Ámbar
+    "dangerous": (0, 0, 255),      # Rojo
+    "animal": (220, 120, 255),     # Violeta
 }
 
 CATEGORY_PRIORITY = {
-    "dangerous": 4,
-    "unidentified": 3,
-    "known": 2,
-    "household": 1,
+    "dangerous": 5,
+    "unidentified": 4,
+    "known": 3,
+    "household": 2,
+    "animal": 1,
 }
 
 PERSON_CONFIRM_STREAK = 2
+ANIMAL_CONFIRM_STREAK = 3
 MOTION_CONFIRM_STREAK = 4
 
 
@@ -43,7 +59,6 @@ class InferenceEngine:
         auto_tracker: AutoTracker,
         face_identifier: FaceIdentifier,
         on_detections: Callable[[str, np.ndarray, List[Detection], bool], None],
-        on_active_frame: Optional[Callable[[str, np.ndarray], None]] = None,
     ):
         logger.info(f"Cargando modelo YOLO: {model_path}")
         self._model = YOLO(model_path)
@@ -55,7 +70,6 @@ class InferenceEngine:
         self._tracker = auto_tracker
         self._face_identifier = face_identifier
         self._on_detections = on_detections
-        self._on_active_frame = on_active_frame
         self._motion_detectors = {
             cam_id: MotionDetector(cfg.detection.min_motion_area)
             for cam_id, cfg in configs.items()
@@ -112,7 +126,9 @@ class InferenceEngine:
                         if hd is None or seq == self._last_frame_seq.get(cam_id, -1):
                             continue
                         self._last_frame_seq[cam_id] = seq
-                        small = cv2.resize(hd, (self._inf_w, self._inf_h), interpolation=cv2.INTER_LINEAR)
+                        small = cv2.resize(
+                            hd, (self._inf_w, self._inf_h), interpolation=cv2.INTER_LINEAR
+                        )
                     else:
                         small = worker.get_inference_frame(self._inf_w, self._inf_h)
                         hd = worker.get_frame()
@@ -124,9 +140,10 @@ class InferenceEngine:
 
                     hd_h, hd_w = hd.shape[:2]
                     det_cfg = cfg.detection
+                    target_classes = det_cfg.classes if det_cfg.classes else [0]
 
                     results = self._model.predict(
-                        small, classes=det_cfg.classes, conf=det_cfg.min_confidence, verbose=False
+                        small, classes=target_classes, conf=det_cfg.min_confidence, verbose=False
                     )
 
                     raw_boxes = []
@@ -135,18 +152,20 @@ class InferenceEngine:
                             x1, y1, x2, y2 = map(int, box.xyxy[0])
                             bbox_inf = BoundingBox(x1, y1, x2, y2)
                             if self._point_in_roi(bbox_inf.foot_point, det_cfg.roi_polygon):
+                                cls_id = int(box.cls[0])
                                 bbox_hd = bbox_inf.scale_to(self._inf_w, self._inf_h, hd_w, hd_h)
                                 raw_boxes.append(
                                     (
-                                        int(box.cls[0]),
-                                        res.names.get(int(box.cls[0]), "persona"),
+                                        cls_id,
+                                        res.names.get(cls_id, "objeto"),
                                         float(box.conf[0]),
                                         bbox_inf,
                                         bbox_hd,
                                     )
                                 )
 
-                    person_boxes_hd = [item[4] for item in raw_boxes]
+                    # Reconocimiento facial SOLO sobre cajas de personas (class_id == 0)
+                    person_boxes_hd = [item[4] for item in raw_boxes if item[0] == 0]
                     identified_faces: List[IdentifiedFace] = (
                         self._face_identifier.identify_faces_in_frame(hd, person_boxes_hd)
                         if person_boxes_hd
@@ -157,6 +176,23 @@ class InferenceEngine:
 
                     valid: List[Detection] = []
                     for cls_id, label, conf, bbox_inf, bbox_hd in raw_boxes:
+                        if cls_id != 0:
+                            animal_label = ANIMAL_CLASS_NAMES.get(cls_id, str(label).capitalize())
+                            valid.append(
+                                Detection(
+                                    class_id=cls_id,
+                                    label=animal_label,
+                                    confidence=conf,
+                                    bbox_inf=bbox_inf,
+                                    bbox_hd=bbox_hd,
+                                    is_known=False,
+                                    person_name=animal_label,
+                                    category="animal",
+                                    face_bbox_inf=None,
+                                )
+                            )
+                            continue
+
                         matched_faces = [
                             f
                             for f in identified_faces
@@ -256,7 +292,9 @@ class InferenceEngine:
 
                     if motion_box is not None:
                         mb_hd = motion_box.scale_to(self._inf_w, self._inf_h, hd_w, hd_h)
-                        cv2.rectangle(ann_hd, (mb_hd.x1, mb_hd.y1), (mb_hd.x2, mb_hd.y2), (0, 215, 255), 2)
+                        cv2.rectangle(
+                            ann_hd, (mb_hd.x1, mb_hd.y1), (mb_hd.x2, mb_hd.y2), (0, 215, 255), 2
+                        )
                         cv2.putText(
                             ann_hd,
                             "Movimiento",
@@ -269,13 +307,12 @@ class InferenceEngine:
 
                     worker.set_annotated_frame(ann_hd)
 
-                    # Continuar grabando frames mientras el clip activo siga abierto (ventana de 30s)
-                    if self._on_active_frame is not None:
-                        self._on_active_frame(cam_id, ann_hd)
+                    person_dets = [d for d in valid if d.class_id == 0]
+                    animal_dets = [d for d in valid if d.class_id != 0]
 
-                    if valid and streak >= PERSON_CONFIRM_STREAK:
+                    if person_dets and streak >= PERSON_CONFIRM_STREAK:
                         primary = max(
-                            valid,
+                            person_dets,
                             key=lambda x: (
                                 CATEGORY_PRIORITY.get(x.category or "unidentified", 0),
                                 x.bbox_inf.area,
@@ -297,6 +334,19 @@ class InferenceEngine:
                                 self._inf_h,
                                 target_mode="person",
                             )
+                        self._on_detections(cam_id, ann_hd, valid, False)
+                    elif animal_dets and streak >= ANIMAL_CONFIRM_STREAK:
+                        if getattr(det_cfg, "track_animals", False):
+                            primary_animal = max(animal_dets, key=lambda x: x.bbox_inf.area)
+                            self._tracker.track_target(
+                                cam_id,
+                                primary_animal.bbox_inf,
+                                self._inf_w,
+                                self._inf_h,
+                                target_mode="motion",
+                            )
+                        else:
+                            self._tracker.check_idle_return(cam_id)
                         self._on_detections(cam_id, ann_hd, valid, False)
                     elif motion_box is not None and streak >= 2:
                         self._tracker.track_target(

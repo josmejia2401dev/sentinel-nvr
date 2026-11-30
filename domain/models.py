@@ -11,7 +11,7 @@ class PTZConfig(BaseModel):
     password: str = ""
     auto_tracking: bool = False
     return_to_home: bool = True
-    return_mode: str = "auto"
+    return_mode: str = "auto"  # "auto" (odometría + alineación visual) | "preset" (ONVIF nativo)
     home_preset: str = "1"
     home_return_sec: int = 20
     invert_pan: bool = False
@@ -30,6 +30,7 @@ class DetectionConfig(BaseModel):
     notify_only_unknown: bool = True
     detect_motion: bool = True
     min_motion_area: int = 1500
+    track_animals: bool = False
 
 
 class CameraConfig(BaseModel):
@@ -62,6 +63,7 @@ class BoundingBox:
 
     @property
     def head_anchor(self) -> Tuple[int, int]:
+        """Punto estimado del rostro (20% superior de la silueta) en lugar del pecho."""
         height = max(1, self.y2 - self.y1)
         return ((self.x1 + self.x2) // 2, int(self.y1 + height * 0.20))
 

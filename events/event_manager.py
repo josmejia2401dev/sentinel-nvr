@@ -17,10 +17,11 @@ logger = logging.getLogger("EventManager")
 
 EVENT_TYPE_RANK = {
     "motion": 0,
-    "unidentified": 1,
-    "known": 2,
-    "household": 3,
-    "dangerous": 4,
+    "animal": 1,
+    "unidentified": 2,
+    "known": 3,
+    "household": 4,
+    "dangerous": 5,
 }
 
 
@@ -110,7 +111,10 @@ class EventManager:
 
         cats = [getattr(d, "category", "unidentified") for d in detections]
         has_named_face = any(
-            d.person_name and not d.person_name.startswith("Desconocido") for d in detections
+            d.class_id == 0
+            and d.person_name
+            and not d.person_name.startswith("Desconocido")
+            for d in detections
         )
 
         if "dangerous" in cats:
@@ -119,8 +123,13 @@ class EventManager:
             return "unidentified", True, has_named_face
         if "known" in cats:
             return "known", True, has_named_face
-        should_notify = not cfg.detection.notify_only_unknown
-        return "household", should_notify, has_named_face
+        if "household" in cats:
+            should_notify = not cfg.detection.notify_only_unknown
+            return "household", should_notify, has_named_face
+        if "animal" in cats:
+            should_notify = not cfg.detection.notify_only_unknown
+            return "animal", should_notify, False
+        return "motion", True, False
 
     def handle_detections(
         self, cam_id: str, ann_frame, detections: List[Detection], motion: bool
@@ -131,6 +140,7 @@ class EventManager:
 
         event_type, should_notify, has_named_face = self._classify_detections(cfg, detections)
         max_conf = max((d.confidence for d in detections), default=0.0)
+        person_count = sum(1 for d in detections if d.class_id == 0)
         now = time.time()
 
         absence_timeout = max(30.0, float(cfg.detection.post_detection_sec))
@@ -215,7 +225,7 @@ class EventManager:
                     target_event_id,
                     updated_type,
                     updated_conf,
-                    len(detections),
+                    person_count,
                     detections,
                 )
             if trigger_late_alert:
@@ -226,7 +236,7 @@ class EventManager:
                     updated_type,
                     now,
                     updated_conf,
-                    len(detections),
+                    person_count,
                     detections,
                     snap_rel,
                     None,
@@ -245,7 +255,7 @@ class EventManager:
             updated_type,
             now,
             updated_conf,
-            len(detections),
+            person_count,
             detections,
             snap_rel,
             None,
