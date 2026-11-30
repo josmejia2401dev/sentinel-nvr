@@ -1,95 +1,91 @@
 import json
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 import cv2
 import numpy as np
 from database.connection import SQLiteConnectionManager
-from domain.models import CameraConfig, DetectionConfig, GlobalSettings, PTZConfig
+from domain.models import AppSettings, CameraConfig, Detection, DetectionEvent
 
 
 class SQLiteSettingsRepository:
     def __init__(self, conn_mgr: SQLiteConnectionManager):
-        self._conn_mgr = conn_mgr
+        self.conn_mgr = conn_mgr
 
-    def get_global(self) -> GlobalSettings:
-        conn = self._conn_mgr.get_connection()
-        rows = conn.execute("SELECT key, value_json FROM settings").fetchall()
-        data = {r["key"]: json.loads(r["value_json"]) for r in rows}
-        return GlobalSettings(**data)
+    def get_global(self) -> AppSettings:
+        conn = self.conn_mgr.get_connection()
+        row = conn.execute("SELECT value_json FROM system_settings WHERE key = 'global_config'").fetchone()
+        data = json.loads(row[0]) if row else {}
+        return AppSettings(
+            app={"name": "Sentinel NVR", "port": 8000},
+            auth=data.get("auth", {}),
+            inference=data.get("inference", {}),
+            storage=data.get("storage", {}),
+            notifications=data.get("notifications", {}),
+        )
 
-    def save_global(self, settings: GlobalSettings) -> None:
-        conn = self._conn_mgr.get_connection()
-        with self._conn_mgr.write_lock:
-            for k, v in settings.model_dump().items():
-                conn.execute(
-                    "INSERT INTO settings (key, value_json) VALUES (?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
-                    (k, json.dumps(v)),
-                )
-            conn.commit()
+    def update_global(self, updates: dict) -> None:
+        conn = self.conn_mgr.get_connection()
+        row = conn.execute("SELECT value_json FROM system_settings WHERE key = 'global_config'").fetchone()
+        data = json.loads(row[0]) if row else {}
+        for k, v in updates.items():
+            data[k] = v
+        conn.execute(
+            "UPDATE system_settings SET value_json = ?, updated_at = ? WHERE key = 'global_config'",
+            (json.dumps(data), time.time()),
+        )
+        conn.commit()
 
 
 class SQLiteCameraRepository:
     def __init__(self, conn_mgr: SQLiteConnectionManager):
-        self._conn_mgr = conn_mgr
+        self.conn_mgr = conn_mgr
 
     def get_all(self, only_enabled: bool = False) -> List[CameraConfig]:
-        conn = self._conn_mgr.get_connection()
-        sql = "SELECT * FROM cameras"
-        if only_enabled:
-            sql += " WHERE enabled = 1"
-        rows = conn.execute(sql).fetchall()
-        result: List[CameraConfig] = []
+        conn = self.conn_mgr.get_connection()
+        query = "SELECT * FROM cameras" + (" WHERE enabled = 1" if only_enabled else "")
+        rows = conn.execute(query).fetchall()
+        cams = []
         for r in rows:
-            ptz_dict = json.loads(r["ptz_json"])
-            det_dict = json.loads(r["detection_json"])
-            result.append(
+            cams.append(
                 CameraConfig(
                     id=r["id"],
                     name=r["name"],
                     enabled=bool(r["enabled"]),
                     rtsp_url=r["rtsp_url"],
-                    ptz=PTZConfig(**ptz_dict),
-                    detection=DetectionConfig(**det_dict),
+                    ptz=json.loads(r["ptz_json"]),
+                    detection=json.loads(r["detection_json"]),
                 )
             )
-        return result
+        return cams
 
     def save(self, cam: CameraConfig) -> None:
-        conn = self._conn_mgr.get_connection()
-        with self._conn_mgr.write_lock:
-            conn.execute(
-                """
-                INSERT INTO cameras (id, name, enabled, rtsp_url, ptz_json, detection_json)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    enabled = excluded.enabled,
-                    rtsp_url = excluded.rtsp_url,
-                    ptz_json = excluded.ptz_json,
-                    detection_json = excluded.detection_json
-                """,
-                (
-                    cam.id,
-                    cam.name,
-                    1 if cam.enabled else 0,
-                    cam.rtsp_url,
-                    json.dumps(cam.ptz.model_dump()),
-                    json.dumps(cam.detection.model_dump()),
-                ),
-            )
-            conn.commit()
+        conn = self.conn_mgr.get_connection()
+        conn.execute(
+            """INSERT OR REPLACE INTO cameras
+               (id, name, enabled, rtsp_url, ptz_json, detection_json, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                cam.id,
+                cam.name,
+                int(cam.enabled),
+                cam.rtsp_url,
+                cam.ptz.model_dump_json(),
+                cam.detection.model_dump_json(),
+                time.time(),
+            ),
+        )
+        conn.commit()
 
     def delete(self, cam_id: str) -> None:
-        conn = self._conn_mgr.get_connection()
-        with self._conn_mgr.write_lock:
-            conn.execute("DELETE FROM cameras WHERE id = ?", (cam_id,))
-            conn.commit()
+        conn = self.conn_mgr.get_connection()
+        conn.execute("DELETE FROM cameras WHERE id = ?", (cam_id,))
+        conn.commit()
 
 
 class SQLiteEventRepository:
     def __init__(self, conn_mgr: SQLiteConnectionManager):
-        self._conn_mgr = conn_mgr
+        self.conn_mgr = conn_mgr
 
     @staticmethod
     def _probe_duration_sec(clip_abs: Path) -> float:
@@ -104,358 +100,366 @@ class SQLiteEventRepository:
             pass
         return 0.0
 
-    @classmethod
-    def _hydrate_event(cls, row) -> dict:
-        d = dict(row)
-        d["detected_names"] = json.loads(d.pop("detected_names_json", "[]") or "[]")
-        raw_meta = d.pop("video_meta_json", None)
-        d["video_meta"] = json.loads(raw_meta) if raw_meta else None
-        d["is_live"] = d.get("clip_status") == "recording"
+    def save(self, event: DetectionEvent, clip_status: str = "disabled") -> None:
+        conn = self.conn_mgr.get_connection()
+        d_names = json.dumps([d.person_name for d in event.detections if d.person_name])
+        conn.execute(
+            """INSERT INTO events
+            (event_id, camera_id, camera_name, event_type, timestamp, max_confidence,
+             person_count, detected_names_json, snapshot_path, clip_path, clip_status, video_meta_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                event.event_id,
+                event.camera_id,
+                event.camera_name,
+                event.event_type,
+                event.timestamp,
+                event.max_confidence,
+                event.person_count,
+                d_names,
+                event.snapshot_path,
+                event.clip_path,
+                clip_status,
+                None,
+            ),
+        )
+        conn.commit()
 
-        clip_rel = d.get("clip_path")
-        if clip_rel and d.get("clip_status") == "ready":
-            clip_abs = Path("storage") / clip_rel
-            if clip_abs.exists():
-                if not d["video_meta"]:
-                    size_bytes = clip_abs.stat().st_size
-                    d["video_meta"] = {
-                        "filename": clip_abs.name,
-                        "extension": clip_abs.suffix.lower(),
-                        "size_bytes": size_bytes,
-                        "size_mb": round(size_bytes / (1024 * 1024), 2),
-                    }
-                if "duration_sec" not in d["video_meta"] or not d["video_meta"]["duration_sec"]:
-                    d["video_meta"]["duration_sec"] = cls._probe_duration_sec(clip_abs)
+    def update_event_details(
+        self,
+        event_id: str,
+        event_type: str,
+        max_confidence: float,
+        person_count: int,
+        detections: List[Detection],
+    ) -> None:
+        conn = self.conn_mgr.get_connection()
+        d_names = json.dumps([d.person_name for d in detections if d.person_name])
+        conn.execute(
+            """UPDATE events
+               SET event_type = ?, max_confidence = ?, person_count = ?, detected_names_json = ?
+               WHERE event_id = ?""",
+            (event_type, max_confidence, person_count, d_names, event_id),
+        )
+        conn.commit()
+
+    def update_video_meta(self, event_id: str, clip_path: str, size_bytes: int) -> None:
+        conn = self.conn_mgr.get_connection()
+        clip_abs = Path("storage") / clip_path
+        duration_sec = self._probe_duration_sec(clip_abs) if clip_abs.exists() else 0.0
+        meta = json.dumps(
+            {
+                "filename": clip_path.split("/")[-1],
+                "extension": ".mp4",
+                "size_bytes": size_bytes,
+                "size_mb": round(size_bytes / 1048576, 2),
+                "duration_sec": duration_sec,
+            }
+        )
+        conn.execute(
+            "UPDATE events SET clip_path = ?, clip_status = 'ready', video_meta_json = ? WHERE event_id = ?",
+            (clip_path, meta, event_id),
+        )
+        conn.commit()
+
+    def update_clip_status(self, event_id: str, clip_status: str) -> None:
+        conn = self.conn_mgr.get_connection()
+        conn.execute(
+            "UPDATE events SET clip_status = ? WHERE event_id = ?",
+            (clip_status, event_id),
+        )
+        conn.commit()
+
+    def delete_by_id(self, event_id: str) -> None:
+        conn = self.conn_mgr.get_connection()
+        conn.execute("DELETE FROM events WHERE event_id = ?", (event_id,))
+        conn.commit()
+
+    def _row_to_dict(self, r) -> dict:
+        d = dict(r)
+        d["video_meta"] = json.loads(d.pop("video_meta_json")) if d["video_meta_json"] else None
+        d["detected_names"] = (
+            json.loads(d.pop("detected_names_json")) if d["detected_names_json"] else []
+        )
+        if d["video_meta"]:
+            d["clip_status"] = "ready"
+            if not d["video_meta"].get("duration_sec") and d.get("clip_path"):
+                clip_abs = Path("storage") / d["clip_path"]
+                if clip_abs.exists():
+                    d["video_meta"]["duration_sec"] = self._probe_duration_sec(clip_abs)
+        elif not d.get("clip_status"):
+            d["clip_status"] = "disabled"
         return d
 
-    def save_event(self, ev: dict) -> None:
-        conn = self._conn_mgr.get_connection()
-        with self._conn_mgr.write_lock:
-            conn.execute(
-                """
-                INSERT INTO events (
-                    event_id, camera_id, camera_name, event_type, timestamp,
-                    max_confidence, person_count, detected_names_json,
-                    snapshot_path, clip_path, clip_status, video_meta_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    ev["event_id"],
-                    ev["camera_id"],
-                    ev["camera_name"],
-                    ev["event_type"],
-                    ev["timestamp"],
-                    ev["max_confidence"],
-                    ev["person_count"],
-                    json.dumps(ev.get("detected_names", [])),
-                    ev.get("snapshot_path"),
-                    ev.get("clip_path"),
-                    ev.get("clip_status", "disabled"),
-                    json.dumps(ev["video_meta"]) if ev.get("video_meta") else None,
-                ),
-            )
-            conn.commit()
-
-    def update_event_details(self, event_id: str, updates: dict) -> None:
-        conn = self._conn_mgr.get_connection()
-        fields = []
-        vals = []
-        if "event_type" in updates:
-            fields.append("event_type = ?")
-            vals.append(updates["event_type"])
-        if "person_count" in updates:
-            fields.append("person_count = ?")
-            vals.append(updates["person_count"])
-        if "max_confidence" in updates:
-            fields.append("max_confidence = ?")
-            vals.append(updates["max_confidence"])
-        if "detected_names" in updates:
-            fields.append("detected_names_json = ?")
-            vals.append(json.dumps(updates["detected_names"]))
-        if not fields:
-            return
-        vals.append(event_id)
-        with self._conn_mgr.write_lock:
-            conn.execute(f"UPDATE events SET {', '.join(fields)} WHERE event_id = ?", vals)
-            conn.commit()
-
-    def update_event_clip(
-        self, event_id: str, clip_status: str, video_meta: Optional[dict] = None
-    ) -> None:
-        conn = self._conn_mgr.get_connection()
-        with self._conn_mgr.write_lock:
-            conn.execute(
-                "UPDATE events SET clip_status = ?, video_meta_json = ? WHERE event_id = ?",
-                (clip_status, json.dumps(video_meta) if video_meta else None, event_id),
-            )
-            conn.commit()
-
-    def get_recent_events(
-        self, limit: int = 50, min_duration_sec: Optional[float] = None
+    def list_recent(
+        self,
+        limit: int = 50,
+        camera_id: Optional[str] = None,
+        min_duration_sec: Optional[float] = None,
     ) -> List[dict]:
-        conn = self._conn_mgr.get_connection()
-        fetch_limit = max(limit * 4, 200) if min_duration_sec else limit
-        rows = conn.execute(
-            "SELECT * FROM events ORDER BY timestamp DESC LIMIT ?", (fetch_limit,)
-        ).fetchall()
-        hydrated = [self._hydrate_event(r) for r in rows]
+        conn = self.conn_mgr.get_connection()
+        fetch_limit = max(limit * 4, 250) if min_duration_sec else limit
+        if camera_id:
+            rows = conn.execute(
+                "SELECT * FROM events WHERE camera_id = ? ORDER BY timestamp DESC LIMIT ?",
+                (camera_id, fetch_limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM events ORDER BY timestamp DESC LIMIT ?", (fetch_limit,)
+            ).fetchall()
+        items = [self._row_to_dict(r) for r in rows]
 
         if min_duration_sec is not None and min_duration_sec > 0:
-            hydrated = [
+            items = [
                 ev
-                for ev in hydrated
-                if ev.get("is_live")
+                for ev in items
+                if ev.get("clip_status") == "recording"
                 or float((ev.get("video_meta") or {}).get("duration_sec") or 0.0)
                 >= float(min_duration_sec)
             ]
 
-        return hydrated[:limit]
+        return items[:limit]
 
-    def delete_event(self, event_id: str) -> Optional[dict]:
-        conn = self._conn_mgr.get_connection()
-        row = conn.execute("SELECT * FROM events WHERE event_id = ?", (event_id,)).fetchone()
-        if not row:
-            return None
-        ev = self._hydrate_event(row)
-        with self._conn_mgr.write_lock:
-            conn.execute("DELETE FROM events WHERE event_id = ?", (event_id,))
-            conn.commit()
-        return ev
-
-    def delete_events_bulk(self, event_ids: List[str]) -> List[dict]:
-        if not event_ids:
-            return []
-        conn = self._conn_mgr.get_connection()
-        placeholders = ",".join("?" for _ in event_ids)
+    def get_oldest(self, limit: int) -> List[dict]:
+        conn = self.conn_mgr.get_connection()
         rows = conn.execute(
-            f"SELECT * FROM events WHERE event_id IN ({placeholders})", event_ids
+            "SELECT * FROM events ORDER BY timestamp ASC LIMIT ?", (limit,)
         ).fetchall()
-        deleted = [self._hydrate_event(r) for r in rows]
-        with self._conn_mgr.write_lock:
-            conn.execute(f"DELETE FROM events WHERE event_id IN ({placeholders})", event_ids)
-            conn.commit()
-        return deleted
-
-    def get_all_events_for_quota(self) -> List[dict]:
-        conn = self._conn_mgr.get_connection()
-        rows = conn.execute("SELECT * FROM events ORDER BY timestamp ASC").fetchall()
-        return [self._hydrate_event(r) for r in rows]
-
-    def get_storage_usage_bytes(self) -> int:
-        total = 0
-        for sub in ["snapshots", "clips"]:
-            p = Path("storage") / sub
-            if p.exists():
-                for f in p.iterdir():
-                    if f.is_file():
-                        total += f.stat().st_size
-        return total
+        return [self._row_to_dict(r) for r in rows]
 
 
 class SQLiteFaceRepository:
     def __init__(self, conn_mgr: SQLiteConnectionManager):
-        self._conn_mgr = conn_mgr
-        self._ensure_source_column()
+        self.conn_mgr = conn_mgr
 
-    def _ensure_source_column(self) -> None:
-        conn = self._conn_mgr.get_connection()
-        cols = [r["name"] for r in conn.execute("PRAGMA table_info(face_embeddings)").fetchall()]
-        if "source" not in cols:
-            with self._conn_mgr.write_lock:
-                conn.execute(
-                    "ALTER TABLE face_embeddings ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'"
-                )
-                conn.commit()
-
-    def _hydrate_profile(self, conn, row) -> dict:
-        p = dict(row)
+    def _attach_embeddings(self, conn, p: dict) -> dict:
         p["lives_in_house"] = bool(p.get("lives_in_house", 0))
         p["auto_learn"] = bool(p.get("auto_learn", 1))
-        embs = conn.execute(
-            """
-            SELECT id, thumbnail_path, quality_score, COALESCE(source, 'manual') AS source
-            FROM face_embeddings
-            WHERE profile_id = ?
-            ORDER BY CASE WHEN COALESCE(source, 'manual') = 'manual' THEN 0 ELSE 1 END,
-                     quality_score DESC
-            """,
+        rows = conn.execute(
+            """SELECT id, thumbnail_path, quality_score, COALESCE(source, 'auto') AS source
+               FROM face_embeddings
+               WHERE profile_id = ?
+               ORDER BY CASE WHEN COALESCE(source, 'auto') = 'manual' THEN 0 ELSE 1 END ASC,
+                        created_at DESC,
+                        quality_score DESC""",
             (p["id"],),
         ).fetchall()
-        emb_list = [dict(e) for e in embs]
-        p["embeddings"] = emb_list
-        p["thumbnails"] = [e["thumbnail_path"] for e in emb_list if e.get("thumbnail_path")]
-        p["manual_count"] = sum(1 for e in emb_list if e.get("source") == "manual")
-        p["auto_count"] = sum(1 for e in emb_list if e.get("source") == "auto")
-        p["embedding_count"] = len(emb_list)
+
+        p["thumbnails"] = [r["thumbnail_path"] for r in rows]
+        p["embeddings"] = [
+            {
+                "id": r["id"],
+                "thumbnail_path": r["thumbnail_path"],
+                "quality_score": round(float(r["quality_score"] or 0.0), 1),
+                "source": r["source"],
+            }
+            for r in rows
+        ]
+        p["manual_count"] = sum(1 for r in rows if r["source"] == "manual")
+        p["auto_count"] = sum(1 for r in rows if r["source"] != "manual")
+        p["embedding_count"] = len(rows)
         return p
 
     def get_all_profiles(self) -> List[dict]:
-        conn = self._conn_mgr.get_connection()
-        rows = conn.execute("SELECT * FROM profiles ORDER BY last_seen DESC").fetchall()
-        return [self._hydrate_profile(conn, r) for r in rows]
+        conn = self.conn_mgr.get_connection()
+        profiles = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM face_profiles ORDER BY last_seen DESC").fetchall()
+        ]
+        return [self._attach_embeddings(conn, p) for p in profiles]
 
     def get_profile_by_id(self, profile_id: str) -> Optional[dict]:
-        conn = self._conn_mgr.get_connection()
-        row = conn.execute("SELECT * FROM profiles WHERE id = ?", (profile_id,)).fetchone()
-        return self._hydrate_profile(conn, row) if row else None
+        conn = self.conn_mgr.get_connection()
+        row = conn.execute("SELECT * FROM face_profiles WHERE id = ?", (profile_id,)).fetchone()
+        if not row:
+            return None
+        return self._attach_embeddings(conn, dict(row))
+
+    def get_embeddings_pools(self) -> Dict[str, Dict[str, np.ndarray]]:
+        conn = self.conn_mgr.get_connection()
+        rows = conn.execute(
+            "SELECT id, profile_id, embedding_blob, COALESCE(source, 'auto') AS source FROM face_embeddings"
+        ).fetchall()
+        manual_pool: Dict[str, np.ndarray] = {}
+        auto_pool: Dict[str, np.ndarray] = {}
+        for r in rows:
+            key = f"{r['profile_id']}::{r['id']}"
+            vec = np.frombuffer(r["embedding_blob"], dtype=np.float32).copy()
+            if r["source"] == "manual":
+                manual_pool[key] = vec
+            else:
+                auto_pool[key] = vec
+        return {"manual": manual_pool, "auto": auto_pool}
+
+    def get_embeddings_matrix(self) -> Dict[str, np.ndarray]:
+        pools = self.get_embeddings_pools()
+        merged = dict(pools["auto"])
+        merged.update(pools["manual"])
+        return merged
 
     def save_profile(self, p: dict) -> None:
-        conn = self._conn_mgr.get_connection()
-        with self._conn_mgr.write_lock:
-            conn.execute(
-                """
-                INSERT INTO profiles (
-                    id, name, category, notes, lives_in_house, relation_tag,
-                    auto_learn, created_at, last_seen, seen_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    category = excluded.category,
-                    notes = excluded.notes,
-                    lives_in_house = excluded.lives_in_house,
-                    relation_tag = excluded.relation_tag,
-                    auto_learn = excluded.auto_learn,
-                    last_seen = excluded.last_seen,
-                    seen_count = excluded.seen_count
-                """,
-                (
-                    p["id"],
-                    p["name"],
-                    p.get("category", "unidentified"),
-                    p.get("notes", ""),
-                    1 if p.get("lives_in_house") else 0,
-                    p.get("relation_tag", "Visitante"),
-                    1 if p.get("auto_learn", True) else 0,
-                    p.get("created_at", 0),
-                    p.get("last_seen", 0),
-                    p.get("seen_count", 1),
-                ),
-            )
-            conn.commit()
+        conn = self.conn_mgr.get_connection()
+        conn.execute(
+            """INSERT INTO face_profiles
+               (id, name, category, notes, lives_in_house, relation_tag, auto_learn, created_at, last_seen, seen_count)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                p["id"],
+                p["name"],
+                p["category"],
+                p.get("notes", ""),
+                int(bool(p.get("lives_in_house", False))),
+                p.get("relation_tag", ""),
+                int(bool(p.get("auto_learn", True))),
+                p["created_at"],
+                p["last_seen"],
+                p["seen_count"],
+            ),
+        )
+        conn.commit()
 
-    def update_profile(self, profile_id: str, updates: dict) -> None:
-        if not updates:
-            return
-        conn = self._conn_mgr.get_connection()
-        fields = []
-        vals = []
+    def update_profile(self, p_id: str, updates: dict) -> None:
+        conn = self.conn_mgr.get_connection()
+        allowed = {
+            "name",
+            "category",
+            "notes",
+            "lives_in_house",
+            "relation_tag",
+            "auto_learn",
+            "last_seen",
+            "seen_count",
+        }
+        clean = {}
         for k, v in updates.items():
-            if k in {"lives_in_house", "auto_learn"}:
-                v = 1 if v else 0
-            fields.append(f"{k} = ?")
-            vals.append(v)
-        vals.append(profile_id)
-        with self._conn_mgr.write_lock:
-            conn.execute(f"UPDATE profiles SET {', '.join(fields)} WHERE id = ?", vals)
-            conn.commit()
+            if k in allowed and v is not None:
+                clean[k] = int(v) if isinstance(v, bool) else v
+        if not clean:
+            return
+        sets = ", ".join([f"{k} = ?" for k in clean.keys()])
+        vals = tuple(list(clean.values()) + [p_id])
+        conn.execute(f"UPDATE face_profiles SET {sets} WHERE id = ?", vals)
+        conn.commit()
 
     def save_embedding(
         self,
         emb_id: str,
         profile_id: str,
-        feat: np.ndarray,
-        thumb_rel: str,
+        emb: np.ndarray,
+        thumb_path: str,
         quality: float,
-        source: str = "manual",
+        source: str = "auto",
     ) -> None:
-        conn = self._conn_mgr.get_connection()
-        blob = feat.astype(np.float32).tobytes()
-        with self._conn_mgr.write_lock:
-            conn.execute(
-                """
-                INSERT INTO face_embeddings (id, profile_id, vector_blob, thumbnail_path, quality_score, source)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (emb_id, profile_id, blob, thumb_rel, float(quality), source),
-            )
-            conn.commit()
+        clean_source = "manual" if source == "manual" else "auto"
+        conn = self.conn_mgr.get_connection()
+        conn.execute(
+            """INSERT INTO face_embeddings
+               (id, profile_id, embedding_blob, thumbnail_path, quality_score, source, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                emb_id,
+                profile_id,
+                emb.astype(np.float32).tobytes(),
+                thumb_path,
+                quality,
+                clean_source,
+                time.time(),
+            ),
+        )
+        conn.commit()
 
-    def trim_source_embeddings(self, profile_id: str, source: str, keep_limit: int) -> None:
-        conn = self._conn_mgr.get_connection()
-        rows = conn.execute(
-            """
-            SELECT id, thumbnail_path FROM face_embeddings
-            WHERE profile_id = ? AND COALESCE(source, 'manual') = ?
-            ORDER BY quality_score DESC
-            """,
-            (profile_id, source),
+    def trim_source_embeddings(
+        self, profile_id: str, source: str, keep_limit: int = 8
+    ) -> None:
+        clean_source = "manual" if source == "manual" else "auto"
+        conn = self.conn_mgr.get_connection()
+        excess_rows = conn.execute(
+            """SELECT id, thumbnail_path FROM face_embeddings
+               WHERE profile_id = ? AND COALESCE(source, 'auto') = ?
+               ORDER BY created_at DESC, quality_score DESC
+               LIMIT -1 OFFSET ?""",
+            (profile_id, clean_source, keep_limit),
         ).fetchall()
-        to_remove = rows[keep_limit:]
-        if not to_remove:
-            return
-        with self._conn_mgr.write_lock:
-            for r in to_remove:
-                conn.execute("DELETE FROM face_embeddings WHERE id = ?", (r["id"],))
-                if r["thumbnail_path"]:
-                    p = Path("storage") / r["thumbnail_path"]
-                    if p.exists():
-                        try:
-                            p.unlink()
-                        except Exception:
-                            pass
+        for r in excess_rows:
+            p = Path("storage") / r["thumbnail_path"]
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            conn.execute("DELETE FROM face_embeddings WHERE id = ?", (r["id"],))
+        if excess_rows:
             conn.commit()
 
     def delete_embedding(self, profile_id: str, emb_id: str) -> None:
-        conn = self._conn_mgr.get_connection()
+        conn = self.conn_mgr.get_connection()
         row = conn.execute(
             "SELECT thumbnail_path FROM face_embeddings WHERE id = ? AND profile_id = ?",
             (emb_id, profile_id),
         ).fetchone()
-        with self._conn_mgr.write_lock:
+        if row:
+            p = Path("storage") / row["thumbnail_path"]
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
             conn.execute(
                 "DELETE FROM face_embeddings WHERE id = ? AND profile_id = ?",
                 (emb_id, profile_id),
             )
             conn.commit()
-        if row and row["thumbnail_path"]:
-            p = Path("storage") / row["thumbnail_path"]
-            if p.exists():
-                try:
-                    p.unlink()
-                except Exception:
-                    pass
-
-    def merge_profiles(self, target_id: str, source_ids: List[str], meta: dict) -> None:
-        conn = self._conn_mgr.get_connection()
-        clean_sources = [sid for sid in source_ids if sid != target_id]
-        with self._conn_mgr.write_lock:
-            for sid in clean_sources:
-                conn.execute(
-                    "UPDATE face_embeddings SET profile_id = ? WHERE profile_id = ?",
-                    (target_id, sid),
-                )
-                conn.execute("DELETE FROM profiles WHERE id = ?", (sid,))
-            conn.commit()
-        if meta:
-            self.update_profile(target_id, meta)
 
     def delete_profile(self, profile_id: str) -> None:
-        conn = self._conn_mgr.get_connection()
+        conn = self.conn_mgr.get_connection()
         rows = conn.execute(
             "SELECT thumbnail_path FROM face_embeddings WHERE profile_id = ?", (profile_id,)
         ).fetchall()
-        with self._conn_mgr.write_lock:
-            conn.execute("DELETE FROM face_embeddings WHERE profile_id = ?", (profile_id,))
-            conn.execute("DELETE FROM profiles WHERE id = ?", (profile_id,))
-            conn.commit()
         for r in rows:
-            if r["thumbnail_path"]:
-                p = Path("storage") / r["thumbnail_path"]
-                if p.exists():
-                    try:
-                        p.unlink()
-                    except Exception:
-                        pass
+            p = Path("storage") / r["thumbnail_path"]
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        conn.execute("DELETE FROM face_profiles WHERE id = ?", (profile_id,))
+        conn.commit()
 
-    def get_embeddings_pools(self) -> Dict[str, Dict[str, np.ndarray]]:
-        conn = self._conn_mgr.get_connection()
-        rows = conn.execute(
-            "SELECT id, profile_id, vector_blob, COALESCE(source, 'manual') AS source FROM face_embeddings"
-        ).fetchall()
-        pools: Dict[str, Dict[str, np.ndarray]] = {"manual": {}, "auto": {}}
-        for r in rows:
-            vec = np.frombuffer(r["vector_blob"], dtype=np.float32).reshape(1, -1)
-            key = f"{r['profile_id']}::{r['id']}"
-            bucket = "auto" if r["source"] == "auto" else "manual"
-            pools[bucket][key] = vec
-        return pools
+    def merge_profiles(
+        self, target_id: str, source_ids: List[str], metadata_updates: Optional[dict] = None
+    ) -> None:
+        sources = [sid for sid in source_ids if sid != target_id]
+        if not sources:
+            if metadata_updates:
+                self.update_profile(target_id, metadata_updates)
+            return
+
+        conn = self.conn_mgr.get_connection()
+        all_ids = [target_id] + sources
+        placeholders = ",".join(["?"] * len(all_ids))
+
+        agg = conn.execute(
+            f"SELECT SUM(seen_count) as total_seen, MAX(last_seen) as max_seen FROM face_profiles WHERE id IN ({placeholders})",
+            tuple(all_ids),
+        ).fetchone()
+
+        src_placeholders = ",".join(["?"] * len(sources))
+        conn.execute(
+            f"UPDATE face_embeddings SET profile_id = ? WHERE profile_id IN ({src_placeholders})",
+            tuple([target_id] + sources),
+        )
+
+        conn.execute(f"DELETE FROM face_profiles WHERE id IN ({src_placeholders})", tuple(sources))
+        conn.commit()
+
+        self.trim_source_embeddings(target_id, "manual", keep_limit=15)
+        self.trim_source_embeddings(target_id, "auto", keep_limit=8)
+
+        updates = {
+            "seen_count": int(agg["total_seen"] or 1),
+            "last_seen": float(agg["max_seen"] or time.time()),
+        }
+        if metadata_updates:
+            updates.update(metadata_updates)
+        self.update_profile(target_id, updates)

@@ -101,7 +101,6 @@ class NVROrchestrator:
             self.auto_tracker,
             self.face_identifier,
             self.event_manager.handle_detections,
-            on_active_frame=self.event_manager.feed_active_frame,
         )
 
     def start(self) -> None:

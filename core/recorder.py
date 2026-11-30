@@ -1,172 +1,211 @@
+from collections import deque
 import logging
 import os
 import subprocess
+import sys
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Optional
-import cv2
-import numpy as np
+from typing import Callable, Deque, Dict, Optional
+from core.interfaces import IRecorder
 
 logger = logging.getLogger("FFmpegRecorder")
 
 
-class _ClipWriter:
-    def __init__(
-        self,
-        event_id: str,
-        abs_path: Path,
-        rel_path: str,
-        width: int,
-        height: int,
-        fps: float,
-    ):
-        self.event_id = event_id
-        self.abs_path = abs_path
-        self.rel_path = rel_path
-        self.width = width
-        self.height = height
-        self.fps = fps
-        self.started_at = time.time()
-        self.last_write_ts = 0.0
-        self.frame_count = 0
-        self.min_frame_interval = 1.0 / max(4.0, fps)
-        self.lock = threading.Lock()
-
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-vcodec",
-            "rawvideo",
-            "-pix_fmt",
-            "bgr24",
-            "-s",
-            f"{width}x{height}",
-            "-r",
-            f"{fps:.2f}",
-            "-i",
-            "-",
-            "-an",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "26",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            str(abs_path),
-        ]
-        self.proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-
-    def write(self, frame: np.ndarray) -> bool:
-        now = time.time()
-        with self.lock:
-            if self.proc.poll() is not None or self.proc.stdin is None:
-                return False
-            if (now - self.last_write_ts) < self.min_frame_interval:
-                return True
-
-            out = frame
-            if frame.shape[1] != self.width or frame.shape[0] != self.height:
-                out = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_AREA)
-
-            try:
-                self.proc.stdin.write(out.tobytes())
-                self.last_write_ts = now
-                self.frame_count += 1
-                return True
-            except Exception:
-                return False
-
-    def close(self) -> Optional[dict]:
-        with self.lock:
-            try:
-                if self.proc.stdin:
-                    self.proc.stdin.close()
-            except Exception:
-                pass
-            try:
-                self.proc.wait(timeout=8.0)
-            except Exception:
-                self.proc.kill()
-
-        if not self.abs_path.exists():
-            return None
-
-        size_bytes = self.abs_path.stat().st_size
-        if size_bytes <= 0:
-            return None
-
-        elapsed = max(0.0, time.time() - self.started_at)
-        calc_duration = round(self.frame_count / max(1.0, self.fps), 1)
-        duration_sec = max(calc_duration, round(elapsed, 1)) if self.frame_count > 0 else round(elapsed, 1)
-
-        return {
-            "filename": self.abs_path.name,
-            "extension": self.abs_path.suffix.lower(),
-            "size_bytes": size_bytes,
-            "size_mb": round(size_bytes / (1024 * 1024), 2),
-            "duration_sec": duration_sec,
-        }
+@dataclass
+class _RecordingSession:
+    camera_id: str
+    event_id: str
+    output_path: str
+    proc: subprocess.Popen
+    start_ts: float
+    last_activity_ts: float
+    post_detection_sec: int
+    max_duration_sec: int
+    on_complete: Optional[Callable[[str], None]] = None
+    on_failed: Optional[Callable[[], None]] = None
+    stderr_tail: Deque[str] = field(default_factory=lambda: deque(maxlen=15))
 
 
-class FFmpegRecorder:
-    def __init__(self, clips_dir: str = "storage/clips"):
+class FFmpegRecorder(IRecorder):
+    def __init__(self, clips_dir: str):
         self.clips_dir = Path(clips_dir)
         self.clips_dir.mkdir(parents=True, exist_ok=True)
-        self._writers: Dict[str, _ClipWriter] = {}
+        self._sessions: Dict[str, _RecordingSession] = {}
         self._lock = threading.Lock()
+        self._stopping = False
 
-    def start_clip(
-        self, event_id: str, width: int, height: int, fps: float = 12.0
-    ) -> Optional[str]:
-        even_w = width if width % 2 == 0 else width - 1
-        even_h = height if height % 2 == 0 else height - 1
-        if even_w < 64 or even_h < 64:
-            return None
-
-        filename = f"{event_id}.mp4"
-        abs_path = self.clips_dir / filename
-        rel_path = f"clips/{filename}"
-
-        try:
-            writer = _ClipWriter(event_id, abs_path, rel_path, even_w, even_h, fps)
-            with self._lock:
-                self._writers[event_id] = writer
-            return rel_path
-        except Exception as exc:
-            logger.error(f"No se pudo iniciar FFmpeg para {event_id}: {exc}")
-            return None
-
-    def write_frame(self, event_id: str, frame: np.ndarray) -> bool:
+    def is_recording_event(self, event_id: str) -> bool:
         with self._lock:
-            writer = self._writers.get(event_id)
-        if not writer:
+            return any(
+                s.event_id == event_id and s.proc.poll() is None
+                for s in self._sessions.values()
+            )
+
+    def keep_alive(self, camera_id: str) -> bool:
+        with self._lock:
+            session = self._sessions.get(camera_id)
+            if session and session.proc.poll() is None:
+                session.last_activity_ts = time.time()
+                return True
             return False
-        return writer.write(frame)
 
-    def stop_clip(self, event_id: str) -> Optional[dict]:
+    def stop_camera(self, camera_id: str) -> None:
         with self._lock:
-            writer = self._writers.pop(event_id, None)
-        if not writer:
-            return None
-        return writer.close()
+            session = self._sessions.get(camera_id)
+        if session:
+            self._finalize_process(session.proc)
 
     def stop_all(self) -> None:
+        self._stopping = True
         with self._lock:
-            writers = list(self._writers.values())
-            self._writers.clear()
-        for w in writers:
-            w.close()
+            sessions = list(self._sessions.values())
+        for s in sessions:
+            self._finalize_process(s.proc)
+
+    @staticmethod
+    def _finalize_process(proc: subprocess.Popen) -> None:
+        try:
+            if proc.poll() is None and proc.stdin:
+                proc.stdin.write(b"q\n")
+                proc.stdin.flush()
+                proc.wait(timeout=8.0)
+        except Exception:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _drain_stderr(session: _RecordingSession) -> None:
+        if not session.proc.stderr:
+            return
+        try:
+            for raw_line in iter(session.proc.stderr.readline, b""):
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line:
+                    session.stderr_tail.append(line)
+        except Exception:
+            pass
+
+    def start_recording(
+        self,
+        camera_id: str,
+        rtsp_url: str,
+        output_path: str,
+        post_detection_sec: int = 30,
+        max_duration_sec: int = 600,
+        on_complete: Optional[Callable[[str], None]] = None,
+        event_id: str = "",
+        on_failed: Optional[Callable[[], None]] = None,
+    ) -> bool:
+        if self._stopping or self.keep_alive(camera_id):
+            return False
+        hold_sec = max(30, int(post_detection_sec))
+        max_sec = max(60, int(max_duration_sec))
+        with self._lock:
+            if camera_id in self._sessions:
+                return False
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-fflags",
+                "+genpts",
+                "-rtsp_transport",
+                "tcp",
+                "-i",
+                rtsp_url,
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-movflags",
+                "+faststart",
+                output_path,
+            ]
+            kwargs = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.PIPE,
+            }
+            if sys.platform == "win32":
+                kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            try:
+                proc = subprocess.Popen(cmd, **kwargs)
+                now = time.time()
+                session = _RecordingSession(
+                    camera_id,
+                    event_id,
+                    output_path,
+                    proc,
+                    now,
+                    now,
+                    hold_sec,
+                    max_sec,
+                    on_complete,
+                    on_failed,
+                )
+                self._sessions[camera_id] = session
+            except Exception as exc:
+                logger.error(f"[{camera_id}] Error iniciando FFmpeg: {exc}")
+                if on_failed:
+                    on_failed()
+                return False
+
+        logger.info(f"[{camera_id}] Grabación iniciada (espera={hold_sec}s) -> {output_path}")
+        threading.Thread(target=self._drain_stderr, args=(session,), daemon=True).start()
+        threading.Thread(target=self._watchdog_loop, args=(session,), daemon=True).start()
+        return True
+
+    def _watchdog_loop(self, session: _RecordingSession) -> None:
+        cam_id = session.camera_id
+        try:
+            while not self._stopping:
+                time.sleep(0.5)
+                if session.proc.poll() is not None:
+                    break
+                now = time.time()
+                if (now - session.last_activity_ts) >= session.post_detection_sec or (
+                    now - session.start_ts
+                ) >= session.max_duration_sec:
+                    self._finalize_process(session.proc)
+                    break
+
+            session.proc.wait(timeout=5.0)
+            if os.path.exists(session.output_path) and os.path.getsize(session.output_path) > 0:
+                logger.info(f"[{cam_id}] Clip cerrado correctamente: {session.output_path}")
+                if session.on_complete:
+                    session.on_complete(session.output_path)
+            else:
+                tail = " | ".join(session.stderr_tail)
+                logger.error(f"[{cam_id}] Clip vacío o fallido. FFmpeg: {tail}")
+                if session.on_failed:
+                    session.on_failed()
+        except Exception as exc:
+            logger.warning(f"[{cam_id}] Error finalizando clip: {exc}")
+            if session.on_failed:
+                session.on_failed()
+        finally:
+            with self._lock:
+                self._sessions.pop(cam_id, None)
